@@ -2221,6 +2221,12 @@ def _entry_route_checks(sig, seconds_left):
     impulse = sig.get("impulse_internal") or {}
     noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
     sides = {}
+    ut_substitutes = {
+        "Tendencia de 3 minutos a favor": "structure",
+        "Fuerza de tendencia o RSI suficientes": "adx_or_rsi",
+        "MACD de 3 minutos a favor": "macd",
+        "Momentum de 3 minutos a favor": "momentum",
+    }
     for side,sign,other in (("UP",1,"DOWN"),("DOWN",-1,"UP")):
         up = sign == 1
         exhausted = bool(impulse.get("exhaust_up" if up else "exhaust_down"))
@@ -2282,9 +2288,17 @@ def _entry_route_checks(sig, seconds_left):
                              and (all(ok for _,ok in current) or d3 == side))
         sides[side] = []
         for name,checks in routes:
+            missing = [label for label, ok in checks if not ok]
+            ut_replaced = None
+            if (sig.get("ut_direction") == side and len(missing) == 1
+                    and missing[0] in ut_substitutes):
+                checks = [(f"UT a favor suple: {label}", True) if label == missing[0]
+                          else (label, ok) for label, ok in checks]
+                name += " + UT"
+                ut_replaced = ut_substitutes[missing[0]]
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
                             ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"met":sum(bool(ok) for _,ok in checks),
+            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
 
@@ -2492,7 +2506,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         flow_context["valid"] = (flow_side in ("UP","DOWN") and
             float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
             float(whale.get("flow_strength") or 0)>=.20)
-    route_input = {"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
+    ut_direction = _recent_ut_direction(df, live_price, seconds_left)
+    route_input = {"ut_direction":ut_direction, "rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
@@ -2532,7 +2547,9 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
-    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    selected = (min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced")))
+                if candidate else None)
+    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
@@ -2547,7 +2564,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
@@ -2729,13 +2746,16 @@ def _direction_consistent(candidate, signal, active=None):
     if candidate not in ("UP", "DOWN"):
         return False
     families = _direction_evidence(signal)
-    if len(families) < 3:
-        return False
     agree = sum(v == candidate for v in families.values())
     oppose = len(families) - agree
+    ut_replaced = (signal or {}).get("ut_replaced")
     if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and oppose == 0
-    return agree >= 3 and agree > oppose
+        return agree >= 3 and oppose == 0 and not ut_replaced
+    if agree >= 3 and agree > oppose:
+        return True
+    return (agree == 2 and oppose == 0
+            and (signal or {}).get("ut_direction") == candidate
+            and (not ut_replaced or ut_replaced in ("structure", "momentum") and ut_replaced not in families))
 
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
@@ -3859,6 +3879,28 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     return markers
 
 
+def _recent_ut_direction(df, live_price, seconds_left):
+    if seconds_left is None or not 0 < seconds_left <= 900:
+        return None
+    now = pd.Timestamp.now(tz="UTC")
+    bucket = now.floor("min")
+    frame = df[["time", "close", "high", "low"]].sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    if frame.empty:
+        return None
+    idx = frame.index[-1]
+    if live_price is not None and frame.at[idx, "time"] == bucket:
+        frame.at[idx, "close"] = live_price
+        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
+        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
+    markers = _chart_ut_markers(frame)
+    if not markers:
+        return None
+    marker = markers[-1]
+    if marker["time"] >= bucket.timestamp() - 60 and marker["time"] >= now.timestamp() - (900 - seconds_left):
+        return marker["direction"]
+    return None
+
+
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
     minutes = intervals[timeframe]
@@ -4419,7 +4461,6 @@ def live_dashboard():
 
     # PRESEÑAL independiente: permanece visible toda la ronda y NO copia
     # las probabilidades oficiales.
-    ut = sig.get("ut_signal") or {}
     pre = sig.get("presignal") or build_presignal(sig, seconds_left)
     pre_direction = pre["direction"]
     pre_percent = pre["percent"]
