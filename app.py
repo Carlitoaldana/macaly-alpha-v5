@@ -2481,7 +2481,7 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
     return result
 
 
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None, market=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -2506,7 +2506,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         flow_context["valid"] = (flow_side in ("UP","DOWN") and
             float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
             float(whale.get("flow_strength") or 0)>=.20)
-    ut_direction = _recent_ut_direction(df, live_price, seconds_left)
+    ut_direction = _round_ut_direction(df, live_price, market)
     route_input = {"ut_direction":ut_direction, "rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
@@ -3190,7 +3190,7 @@ def _background_history_loop(stop_event=None):
                 background_whale = None
             sig = build_signal(btc_df, target, seconds_left, live_price,
                                getattr(_BACKGROUND_PRICE_SOURCE, "value", None),
-                               whale=background_whale)
+                               whale=background_whale, market=market)
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -3879,12 +3879,18 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     return markers
 
 
-def _recent_ut_direction(df, live_price, seconds_left):
-    if seconds_left is None or not 0 < seconds_left <= 900:
-        return None
+def _round_ut_direction(df, live_price, market):
+    market = market or {}
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
     now = pd.Timestamp.now(tz="UTC")
+    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
+        return None
     bucket = now.floor("min")
-    frame = df[["time", "close", "high", "low"]].sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
+             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
     if frame.empty:
         return None
     idx = frame.index[-1]
@@ -3896,7 +3902,7 @@ def _recent_ut_direction(df, live_price, seconds_left):
     if not markers:
         return None
     marker = markers[-1]
-    if marker["time"] >= bucket.timestamp() - 60 and marker["time"] >= now.timestamp() - (900 - seconds_left):
+    if marker["time"] >= opened.timestamp():
         return marker["direction"]
     return None
 
@@ -4334,7 +4340,7 @@ def live_dashboard():
 
     if btc_ok:
         sig = build_signal(
-            btc_df, target, seconds_left, live_btc_price, source, whale=whale
+            btc_df, target, seconds_left, live_btc_price, source, whale=whale, market=market
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -5042,10 +5048,10 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
-def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None):
+def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None, market=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale, market=market)
     sig["price_source"] = price_source
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(price_source)
                                 if live_price is not None else None)
