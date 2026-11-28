@@ -4572,7 +4572,8 @@ def live_dashboard():
     </div>'''
 
     # Filtra el aviso visual sin intervenir en la confirmación de señales.
-    ut_warning = active in ("UP", "DOWN") and ut.get("ut_short") in ("UP", "DOWN") and ut["ut_short"] != active
+    ut_direction = sig.get("ut_direction")
+    ut_warning = active in ("UP", "DOWN") and ut_direction in ("UP", "DOWN") and ut_direction != active
     show_weakness, weakness_reading = _show_weakness_warning(
         ticker, active, seconds_left, distance, speed10 if speed_ready else None,
         btc_ok and (ut_warning or round_signal.get("reversal")),
