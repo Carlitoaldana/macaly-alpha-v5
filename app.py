@@ -1763,6 +1763,9 @@ def get_btc_data():
     return _fetch_current_btc_candles()
 
 
+WHALE_TRADE_MIN_USD = 10_000
+
+
 def get_coinbase_whale_flow(flow_state=None):
     """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
     response = requests.get(
@@ -1859,16 +1862,42 @@ def get_coinbase_whale_flow(flow_state=None):
                 recent_prices[second] = (trade["t"], trade["notional"] / size)
     price_path = [price for _, price in sorted(recent_prices.values())]
 
+    recent_large_buy = max(
+        (trade for trade in tape
+         if now - trade["t"] <= 10 and trade["side"] == "COMPRA"
+         and trade["notional"] >= WHALE_TRADE_MIN_USD),
+        key=lambda trade: (trade["t"], trade["id"]),
+        default=None,
+    )
+
     return {
         "trade_price_move": move,
         "trade_price_path": price_path,
         "detected": alert is not None, "alert": alert,
+        "recent_large_buy": recent_large_buy,
         "live_buy": b10, "live_sell": s10, "live_total": t10,
         "imbalance": i10, "buy30": b30, "sell30": s30,
         "buy60": b60, "sell60": s60,
         "flow_direction": d10 if same_side else None,
         "flow_strength": max(i10, i30 if same_side else 0.0),
     }
+
+
+def _whale_animation_event(whale, active, state, ticker, seconds_left, now):
+    if (not whale or not state or state.get("ticker") != ticker
+            or seconds_left is None or not 0 < seconds_left <= 900):
+        return None
+    round_started = now - (900 - seconds_left)
+    if active == "UP":
+        trade = whale.get("recent_large_buy")
+        if trade and trade["t"] >= round_started:
+            return f"{ticker}:UP:trade:{trade['id']}"
+    elif active == "DOWN":
+        alert = whale.get("alert") or {}
+        event_start = alert.get("event_start")
+        if alert.get("direction") == "DOWN" and event_start is not None and event_start >= round_started:
+            return f"{ticker}:DOWN:{event_start}"
+    return None
 
 
 def compact_usd(value):
@@ -3874,7 +3903,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     recent = [r for r in tape if 0 <= stamp-float(r["t"]) <= 30]
     buy = sum(float(r["notional"]) for r in recent if r["side"] == "COMPRA")
     sell = sum(float(r["notional"]) for r in recent if r["side"] == "VENTA")
-    threshold = 10000
+    threshold = WHALE_TRADE_MIN_USD
     buys = sum(r["side"] == "COMPRA" and r["notional"] >= threshold for r in recent)
     sells = sum(r["side"] == "VENTA" and r["notional"] >= threshold for r in recent)
     last10 = sum(r["notional"] for r in recent if stamp-r["t"] <= 10)
@@ -4320,14 +4349,7 @@ def live_dashboard():
         else None
     )
 
-    whale_alert = (whale or {}).get("alert") or {}
-    whale_event = None
-    if (active in ("UP", "DOWN") and state.get("ticker") == ticker
-            and seconds_left is not None and 0 < seconds_left <= 900
-            and whale_alert.get("direction") == active):
-        event_start = whale_alert.get("event_start")
-        if event_start is not None and event_start >= time.time() - (900 - seconds_left):
-            whale_event = f"{ticker}:{active}:{event_start}"
+    whale_event = _whale_animation_event(whale, active, state, ticker, seconds_left, time.time())
 
     # Read-only notices. These do not alter the official UP/DOWN or trading.
     # Render del panel de ballenas. Solo visual; no altera el motor v4.6.1.
