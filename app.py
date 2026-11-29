@@ -1763,6 +1763,7 @@ def get_btc_data():
     return _fetch_current_btc_candles()
 
 
+WHALE_TRADE_MIN_USD = 10_000
 SUBMINUTE_CHART_SECONDS = {"15s": 15, "30s": 30}
 
 
@@ -1913,6 +1914,27 @@ def get_coinbase_whale_flow(flow_state=None):
         "flow_direction": d10 if same_side else None,
         "flow_strength": max(i10, i30 if same_side else 0.0),
     }
+
+
+def _whale_animation_event(tape, active, market, now):
+    direction = {"UP": "COMPRA", "DOWN": "VENTA"}.get(active)
+    if not direction or not market:
+        return None
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
+    if pd.isna(opened) or pd.isna(closed) or not opened.timestamp() <= now < closed.timestamp():
+        return None
+    cutoff = max(opened.timestamp(), now - 30)
+    trade = max(
+        (row for row in tape if cutoff <= row["t"] <= now
+         and row["side"] == direction and row["notional"] >= WHALE_TRADE_MIN_USD),
+        key=lambda row: (row["t"], row["id"]), default=None,
+    )
+    if trade:
+        return f"{market['ticker']}:{active}:trade:{trade['id']}"
+    return None
 
 
 def compact_usd(value):
@@ -3923,7 +3945,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     recent = [r for r in tape if 0 <= stamp-float(r["t"]) <= 30]
     buy = sum(float(r["notional"]) for r in recent if r["side"] == "COMPRA")
     sell = sum(float(r["notional"]) for r in recent if r["side"] == "VENTA")
-    threshold = 10000
+    threshold = WHALE_TRADE_MIN_USD
     buys = sum(r["side"] == "COMPRA" and r["notional"] >= threshold for r in recent)
     sells = sum(r["side"] == "VENTA" and r["notional"] >= threshold for r in recent)
     last10 = sum(r["notional"] for r in recent if stamp-r["t"] <= 10)
@@ -4436,14 +4458,11 @@ def live_dashboard():
         else None
     )
 
-    whale_alert = (whale or {}).get("alert") or {}
     whale_event = None
-    if (active in ("UP", "DOWN") and state.get("ticker") == ticker
-            and seconds_left is not None and 0 < seconds_left <= 900
-            and whale_alert.get("direction") == active):
-        event_start = whale_alert.get("event_start")
-        if event_start is not None and event_start >= time.time() - (900 - seconds_left):
-            whale_event = f"{ticker}:{active}:{event_start}"
+    if whale is not None and state and state.get("ticker") == ticker:
+        whale_event = _whale_animation_event(
+            st.session_state.get("whale_flow_tape", []), active, market, time.time(),
+        )
 
     # Read-only notices. These do not alter the official UP/DOWN or trading.
     # Render del panel de ballenas. Solo visual; no altera el motor v4.6.1.
@@ -5273,71 +5292,58 @@ _ALPHA_STABLE_PANEL = r"""
   }
   window.__alphaSyncOfficialSignal = syncOfficialSignal;
   const seenWhaleEvents = new Set();
-  let audioContext, swimmingWhale;
-  function resumeWhaleAudio() {
-    const Audio = window.AudioContext || window.webkitAudioContext;
-    if (!Audio) return;
-    audioContext ??= new Audio();
-    if (audioContext.state !== 'running') return audioContext.resume();
-  }
-  function primeWhaleAudio() {
-    try {
-      Promise.resolve(resumeWhaleAudio()).catch(() => {});
-    } catch {
-      // Algunos navegadores restringen el audio antes de un gesto.
-    }
-  }
-  document.addEventListener('pointerup', primeWhaleAudio, {passive: true});
-  document.addEventListener('keydown', primeWhaleAudio);
-
-  async function whaleCall(whale) {
-    const started = performance.now();
-    try {
-      await resumeWhaleAudio();
-    } catch {
-      return;
-    }
-    if (audioContext?.state !== 'running' || !whale.isConnected
-        || performance.now() - started > 700) return;
-    const start = audioContext.currentTime;
-    const voice = audioContext.createOscillator();
-    const gain = audioContext.createGain();
-    voice.type = 'triangle';
-    voice.frequency.setValueAtTime(230, start);
-    voice.frequency.exponentialRampToValueAtTime(355, start + .32);
-    voice.frequency.exponentialRampToValueAtTime(125, start + 1.2);
-    gain.gain.setValueAtTime(.001, start);
-    gain.gain.exponentialRampToValueAtTime(.09, start + .18);
-    gain.gain.exponentialRampToValueAtTime(.001, start + 1.25);
-    voice.connect(gain).connect(audioContext.destination);
-    voice.start(start);
-    voice.stop(start + 1.26);
-  }
+  let swimmingWhale;
   function showWhale(event) {
-    if (!event) {
-      swimmingWhale?.remove();
-      return;
-    }
-    if (seenWhaleEvents.has(event)) return;
+    if (!event || seenWhaleEvents.has(event) || swimmingWhale?.isConnected) return;
     seenWhaleEvents.add(event);
-    swimmingWhale?.remove();
     const whale = document.createElement('div');
     swimmingWhale = whale;
-    whale.textContent = '🐋';
     whale.setAttribute('role', 'status');
     whale.setAttribute('aria-label', event.includes(':UP:') ? 'Ballenazo comprador' : 'Ballenazo vendedor');
+    const width = 60, height = 78, inset = 8;
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
     Object.assign(whale.style, {
       position:'fixed', top:'0', left:'0', zIndex:'2147483640', pointerEvents:'none',
-      fontSize:'36px', lineHeight:'44px', width:'44px', textAlign:'center',
-      filter:'drop-shadow(0 0 9px #38bdf8)'
+      width:width+'px', height:height+'px', textAlign:'center',
+      filter:'drop-shadow(0 0 10px #38bdf8)'
+    });
+    const icon = document.createElement('span');
+    icon.textContent = '🐋';
+    icon.setAttribute('aria-hidden', 'true');
+    Object.assign(icon.style, {
+      position:'absolute', left:'0', bottom:'0', width:'100%', fontSize:'48px', lineHeight:'56px'
+    });
+    whale.appendChild(icon);
+
+    const spray = [[-17,-20,5],[-9,-27,5],[0,-31,6],[9,-26,5],[17,-19,4]];
+    spray.forEach(([x,y,size], index) => {
+      const drop = document.createElement('span');
+      drop.setAttribute('aria-hidden','true');
+      Object.assign(drop.style, {
+        position:'absolute', left:'35px', top:'35px', width:size+'px', height:(size+3)+'px',
+        borderRadius:'60%', background:'linear-gradient(#d7f7ff,#39c9ff)',
+        opacity:reduced ? '.9' : '0'
+      });
+      whale.appendChild(drop);
+      if (reduced) {
+        drop.style.transform = `translate(${x}px,${y}px)`;
+      } else {
+        drop.animate([
+          {transform:'translate(0,0) scale(.4)', opacity:0},
+          {transform:`translate(${x*.4}px,${y*.7}px) scale(1)`, opacity:1, offset:.23},
+          {transform:`translate(${x}px,${y}px) scale(.85)`, opacity:.95, offset:.43},
+          {transform:`translate(${x*1.25}px,${y*.35}px) scale(.55)`, opacity:0, offset:.72},
+          {opacity:0}
+        ], {duration:1500, delay:index*35, iterations:Infinity});
+      }
     });
     const bounds = root.getBoundingClientRect();
-    const left = Math.max(8, bounds.left + 8);
-    const right = Math.max(left, Math.min(innerWidth, bounds.right) - 52);
-    const top = Math.max(8, Math.min(innerHeight - 52, bounds.top + 8));
-    const bottom = Math.max(top, Math.min(innerHeight, bounds.bottom) - 52);
+    const left = Math.max(inset, Math.min(innerWidth-width-inset, bounds.left+inset));
+    const right = Math.max(left, Math.min(innerWidth, bounds.right)-width-inset);
+    const panelVisible = Math.min(innerHeight,bounds.bottom)-Math.max(0,bounds.top) >= height+2*inset;
+    const top = panelVisible ? Math.max(inset,bounds.top+inset) : inset;
+    const bottom = Math.max(top, (panelVisible ? Math.min(innerHeight,bounds.bottom) : innerHeight)-height-inset);
     document.body.appendChild(whale);
-    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const points = reduced ? [[right, top], [right, top]] :
       [[left, top], [right, top], [right, bottom], [left, bottom], [left, top]];
     const animation = whale.animate(points.map(([x, y], index) => ({
@@ -5345,7 +5351,6 @@ _ALPHA_STABLE_PANEL = r"""
       opacity: index === points.length - 1 ? 0 : 1
     })), {duration: reduced ? 1800 : 5200, easing:'linear'});
     animation.onfinish = () => whale.remove();
-    whaleCall(whale);
   }
   window.__alphaUpdatePanel = function(html, whaleEvent) {
     const template = document.createElement('template');
