@@ -1408,11 +1408,13 @@ class Bot:
             merged = dict(self.settings)
             merged.update(raw)
             settings = valid_settings(merged)
-            reset_progression = isinstance(self,PaperBot) and any(
+            reset_progression = isinstance(self,ConnectedBot) and any(
                 settings[key] != self.settings[key] for key in (*MARTINGALE_SETTINGS, 'starting_balance')
             )
-            if reset_progression and self.positions():
-                raise ValueError('Espera al cierre de la posición virtual antes de cambiar la martingala.')
+            if reset_progression and (self.running or self.positions()):
+                raise ValueError('Pausa las entradas y espera a no tener posiciones antes de cambiar la martingala.')
+            if reset_progression:
+                self.reset_martingale()
             account_message=''
             if settings['starting_balance'] != self.settings['starting_balance']:
                 if self.running or self.positions():
@@ -1420,11 +1422,9 @@ class Bot:
                 previous=self.totals()
                 baseline=self.db.execute('SELECT COALESCE(MAX(id),0) FROM trades').fetchone()[0]
                 self.put('account_start_id',baseline)
-                account_message=f"Nueva prueba con ${settings['starting_balance']:.2f}; historial anterior conservado, saldo anterior ${previous['cash']:.2f}. "
+                account_message=f"Capital asignado actualizado a ${settings['starting_balance']:.2f}; historial anterior conservado, saldo anterior ${previous['cash']:.2f}. "
             self.settings=settings
             self.put('settings',settings)
-            if reset_progression:
-                self.reset_martingale()
             self.db.execute('UPDATE trades SET tp_pct=? WHERE closed IS NULL',
                             (settings['take_profit_pct'],))
             self.event('AJUSTES',account_message+'Ajustes guardados. Meta de ganancia acumulada; Take Profit aplicado también a posiciones abiertas; las demás salidas conservan su plan.')
@@ -1442,11 +1442,11 @@ class Bot:
             else:
                 raise ValueError('Comando desconocido.')
             self.snapshot.update(status='ACTIVO' if self.running else 'PAUSADO')
-            self.event('CONTROL',{'start':'Operación automática activada en el modo seleccionado.','pause':'Entradas pausadas. Gestión de salidas activa.',
+            self.event('CONTROL',{'start':'Operación automática activada en Kalshi.','pause':'Entradas pausadas. Gestión de salidas activa.',
                                  'close':'Cierre solicitado; esperando liquidez actual. Entradas pausadas.'}[name])
 
     def positions(self):
-        if not isinstance(self,(ConnectedBot,PaperBot)):return []
+        if not isinstance(self,ConnectedBot):return []
         return [dict(r) for r in self.db.execute('SELECT * FROM trades WHERE closed IS NULL')]
 
     def totals(self):
@@ -1524,19 +1524,13 @@ class Bot:
             elif p.get('sl_pct') is None and p.get('sl') and price<=p['entry']-p['sl']:
                 reason='STOP LOSS'
             elif p['reverse'] and signal in ('UP','DOWN'):
-                reference=p['side']
-                if isinstance(self,PaperBot):
-                    evidence=json.loads(p.get('entry_evidence') or '{}')
-                    # Honor the original signal for a position already opened with a legacy rule.
-                    if evidence.get('direction_rule') in ('invert','UP','DOWN'):
-                        reference=evidence.get('signal_side') or reference
-                if signal!=reference:
+                if signal!=p['side']:
                     reason='CAMBIO DE SEÑAL'
         if reason:
             self._close(p,price,reason)
 
     def enter(self,market,book,side,remaining,signal=None):
-        if not isinstance(self,(ConnectedBot,PaperBot)):
+        if not isinstance(self,ConnectedBot):
             return 'Lectura activa · conecta una cuenta solo para operar en real.'
         s=self.settings
         if not self.running or self.close_requested or self.positions() or side not in ('UP','DOWN'):
@@ -1556,15 +1550,9 @@ class Bot:
             return 'Meta de ganancia acumulada alcanzada.'
         count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
-        progression = self.martingale_plan() if isinstance(self,PaperBot) else None
-        if progression and progression['enabled']:
-            budget = progression['budget']
-            if budget <= 0:
-                return 'El monto inicial calculado es menor de 1¢.'
-            if budget > total['cash']:
-                return f"Saldo virtual insuficiente para el nivel {progression['level']}."
-        else:
-            budget=float((Decimal(str(max(0.0,total['cash'])))*Decimal(str(s['risk_pct']))/Decimal('100')).quantize(Decimal('0.0001'),rounding='ROUND_DOWN'))
+        progression = self.martingale_plan()
+        allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
+        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
         sized=size_for_budget(book[side]['asks'],budget,s['fee_cents_per_contract'],s['max_entry_cents'])
         if sized is None:return 'Sin liquidez suficiente para el importe configurado dentro del precio máximo.'
@@ -1758,8 +1746,6 @@ class AccountMarketData(MarketData):
 
 
 class ConnectedBot(Bot):
-    def __init__(self, *args, **kwargs):
-        raise ValueError("Versión de simulación: dinero real desactivado.")
     """Separate account ledger. Only confirmed exchange fills create/close trades."""
     def __init__(self,db_path,account):
         self.account=account;self.account_cash=account.balance();self.balance_at=time.monotonic()
@@ -1854,7 +1840,7 @@ class ConnectedBot(Bot):
                             cur=self.db.execute('''INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp,sl,exit_seconds,reverse,tp_pct,sl_pct,entry_evidence)
                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                                 (intent['ticker'],intent['side'],count,price,float(fees),intent['created'],0,0,0,
-                                 plan['reverse'],plan['tp_pct'],plan['sl_pct'],dumps({'order_id':oid,'client_order_id':intent['client_id'],'mode':self.account.environment})))
+                                 plan['reverse'],plan['tp_pct'],plan['sl_pct'],dumps({'order_id':oid,'client_order_id':intent['client_id'],'mode':self.account.environment,'martingale_level':plan.get('martingale_level')})))
                         else:
                             p=self.db.execute('SELECT * FROM trades WHERE id=? AND closed IS NULL',(plan['trade_id'],)).fetchone()
                             if p is None or count>p['quantity']+1e-6:raise ValueError('Salida no coincide con la posición registrada.')
@@ -1866,16 +1852,51 @@ class ConnectedBot(Bot):
                                 self.db.execute('INSERT INTO trades('+','.join(cols)+') VALUES ('+','.join('?' for _ in cols)+')',[rest[k] for k in cols])
                             self.db.execute('UPDATE trades SET quantity=?,entry_fee=?,exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=?',
                                             (count,entry_fee,price,float(fees),stamp(),plan['reason'],pnl,p['id']))
+                            self._advance_level(p)
                         self.db.execute('INSERT INTO events(at,kind,message) VALUES (?,?,?)',
                                         (stamp(),'KALSHI',f"{intent['action'].upper()} {intent['side']} · {count:g} contrato(s) · {price:.2f}¢ · ejecución confirmada"))
                     self.db.execute("UPDATE account_orders SET status='confirmed' WHERE client_id=?",(intent['client_id'],))
                     self.db.commit()
                 except Exception:
                     self.db.rollback();raise
+    def martingale_plan(self):
+        enabled = self.settings['martingale_enabled']
+        maximum = self.settings['martingale_levels']
+        level = min(maximum, max(1, int(self.kv('martingale_level') or 1))) if enabled else 1
+        initial = Decimal(str(self.settings['martingale_initial']))
+        return {'enabled':enabled, 'level':level, 'maximum':maximum,
+                'initial':float(initial), 'budget':float(initial * 2 ** (level-1))}
+
+    def reset_martingale(self):
+        self.put('martingale_level',1)
+
+    def _advance_level(self, position):
+        evidence=json.loads(position['entry_evidence'] or '{}')
+        level=evidence.get('martingale_level')
+        client_id=evidence.get('client_order_id')
+        if not level or not client_id or not self.settings['martingale_enabled']:
+            return
+        rows=self.db.execute('SELECT closed,pnl FROM trades WHERE entry_evidence=?',
+                             (position['entry_evidence'],)).fetchall()
+        if not rows or any(row['closed'] is None for row in rows):
+            return
+        pnl=sum(row['pnl'] or 0 for row in rows)
+        if pnl > 1e-8:
+            self.reset_martingale()
+        elif pnl < -1e-8:
+            if level >= self.settings['martingale_levels']:
+                self.reset_martingale()
+                self.running=False
+            else:
+                self.put('martingale_level',level+1)
+
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-        budget=min(self.totals()['cash'],self.account_cash)*self.settings['risk_pct']/100
+        progression=self.martingale_plan()
+        cash=min(self.totals()['cash'],self.account_cash)
+        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
+        budget=min(self.settings['max_trade_dollars'],cash,allocation)
         series=self.feed.get('/series/KXBTC15M')['series']
         event=self.feed.get('/events/'+quote(market['event_ticker'],safe=''))['event']
         fee_type=event.get('fee_type_override') or series.get('fee_type')
@@ -1893,7 +1914,8 @@ class ConnectedBot(Bot):
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
         if fill_book([x for x in fresh[side]['asks'] if x[0]<=limit],qty) is None:return 'Sin liquidez actual dentro del precio máximo.'
         plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':budget}
+              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
+              'martingale_level':progression['level'] if progression['enabled'] else None}
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
@@ -1904,7 +1926,8 @@ class ConnectedBot(Bot):
             # Parent called this only after nonprovisional official yes/no result.
             pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']
             self.db.execute('UPDATE trades SET exit=?,exit_fee=0,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
-                            (price,stamp(),reason,pnl,p['id']));self.db.commit();return
+                            (price,stamp(),reason,pnl,p['id']))
+            self._advance_level(p);self.db.commit();return
         expected=p['quantity']*(1 if p['side']=='UP' else -1)
         self._position_check(p['ticker'],expected)
         limit=max(.01,min(99.99,math.floor(price*100)/100))
@@ -1924,80 +1947,15 @@ class ConnectedBot(Bot):
 
 
 
-class PaperBot(Bot):
-    """Virtual ledger and public GET-only feed; never owns an account client."""
-    execution_mode = "paper"
-    def __init__(self, db_path=None, feed=None):
-        super().__init__(db_path, feed or MarketData())
-        self.snapshot['mode'] = 'SIMULACIÓN'
-
-    def martingale_plan(self):
-        enabled = self.settings['martingale_enabled']
-        maximum = self.settings['martingale_levels']
-        level = min(maximum, max(1, int(self.kv('martingale_level') or 1))) if enabled else 1
-        initial = Decimal(str(self.settings['martingale_initial']))
-        return {'enabled':enabled, 'level':level, 'maximum':maximum,
-                'initial':float(initial), 'budget':float(initial * 2 ** (level-1))}
-
-    def reset_martingale(self):
-        self.put('martingale_level',1)
-
-    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
-        # step() supplies the radar's confirmed direction for this round.
-        plan = self.martingale_plan()
-        evidence = {'mode':'paper','brain':SIGNAL_ENGINE_REVISION,
-                    'martingale_level':plan['level'] if plan['enabled'] else None}
-        self.db.execute('INSERT INTO trades(ticker,side,quantity,entry,entry_fee,opened,tp_pct,sl_pct,reverse,entry_evidence) VALUES (?,?,?,?,?,?,?,?,?,?)',
-            (market['ticker'],side,quantity,price,fee,stamp(),self.settings['take_profit_pct'],self.settings['stop_loss_pct'],int(self.settings['close_on_reverse']),dumps(evidence)))
-        note = f" · Nivel {plan['level']} · presupuesto USD {plan['budget']:.2f}" if plan['enabled'] else ''
-        self.event('ENTRADA VIRTUAL',f'{side} · {quantity} contrato(s) · {price:.2f}¢ · saldo virtual'+note)
-        return 'Compra virtual registrada; no se envió ninguna orden.'
-
-    def _close(self,p,price,reason,settlement=False):
-        fee=0 if settlement else self.settings['fee_cents_per_contract']*p['quantity']/100
-        pnl=(price-p['entry'])*p['quantity']/100-p['entry_fee']-fee
-        cur=self.db.execute('UPDATE trades SET exit=?,exit_fee=?,closed=?,reason=?,pnl=? WHERE id=? AND closed IS NULL',
-            (price,fee,stamp(),reason,pnl,p['id']))
-        if cur.rowcount:
-            note = self.advance_martingale(p,pnl)
-            self.event('SALIDA VIRTUAL',f"#{p['id']} · {reason} · neto virtual ${pnl:.2f}"+note)
-        self.db.commit()
-
-    def advance_martingale(self,p,pnl):
-        opened_level = json.loads(p.get('entry_evidence') or '{}').get('martingale_level')
-        plan = self.martingale_plan()
-        if not plan['enabled'] or not opened_level or abs(pnl) < 1e-8:
-            return ''
-        if pnl > 0:
-            self.reset_martingale()
-            return ' · Martingala vuelve al nivel 1.'
-        if opened_level >= plan['maximum']:
-            self.reset_martingale()
-            self.running=False
-            return ' · Último nivel perdido. Entradas pausadas; próximo inicio en nivel 1.'
-        self.put('martingale_level',opened_level+1)
-        return f' · Martingala sube al nivel {opened_level+1}.'
-
-    def view(self):
-        with self.lock:
-            result=super().view()
-            result.update(mode='SIMULACIÓN',execution_mode='paper',pending_orders=0,account_balance=None,
-                          martingale=self.martingale_plan())
-            return result
-
-
 def _connect_kalshi(controller,payload):
-    raise ValueError("Versión de simulación: conexión para operar con dinero real desactivada.")
-
-def _connect_kalshi_disabled_original(controller,payload):
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
         raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
     controller.connection_stage='validar el modo y el estado del bot'
     if isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
-        raise ValueError('Pausa las entradas y espera a no tener posiciones antes de cambiar de modo.')
+        raise ValueError('Pausa las entradas y espera a no tener posiciones antes de reconectar la cuenta.')
     if isinstance(controller.bot,ConnectedBot) and controller.bot.pending_orders():raise ValueError('Hay órdenes pendientes; espera a la comprobación automática.')
     env=payload.get('environment')
-    if env=='live' and payload.get('accept_real') is not True:raise ValueError('Marca la casilla de cuenta real para conectar ese entorno.')
+    if env!='live' or payload.get('accept_real') is not True:raise ValueError('Marca la casilla de cuenta real para conectar ese entorno.')
     controller.connection_stage='cargar las dependencias y la clave privada'
     client=KalshiAccount(env,payload.get('key_id'),payload.get('pem'))
     controller.connection_stage='firmar la solicitud y consultar el saldo en Kalshi'
@@ -2031,7 +1989,7 @@ def _connect_kalshi_disabled_original(controller,payload):
             linked=None
             try:
                 linked=ConnectedBot(path,client);linked._process_lock=process_lock
-                # New account ledger inherits allocation/settings but never paper trades.
+                # Hereda los ajustes; cada cuenta conserva un historial propio.
                 if not linked.kv('account_configured'):
                     linked.settings=dict(root.settings);linked.put('settings',linked.settings);linked.put('account_configured',True);linked.db.commit()
                 controller.connection_stage='iniciar la vigilancia de la cuenta'
@@ -2087,7 +2045,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .topbar{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--gold);background:linear-gradient(100deg,#234483,#131e3d);padding:13px 18px;gap:14px;border-radius:5px;box-shadow:0 4px 15px #020612}
 .topbar small,.label{font-size:9px;letter-spacing:1px;color:var(--muted);display:block;margin-bottom:6px}
 .topbar strong{font-size:12px}
-.demo{margin:12px 0;color:#f9db8e;background:#45391f80;border:1px solid #8d7741;padding:9px 13px;border-radius:4px;font-size:11px}
+.feed-notice{margin:12px 0;color:#f9db8e;background:#45391f80;border:1px solid #8d7741;padding:9px 13px;border-radius:4px;font-size:11px}
 .section-title{background:linear-gradient(100deg,#254c9b,#131d3d);padding:12px 15px;border:1px solid #788bc0;margin:14px 0 12px;border-radius:5px;font-weight:bold;text-transform:uppercase;letter-spacing:1px}
 .section-title b{color:var(--gold);margin-right:15px}
 .panel{border:1px solid var(--line);border-left:3px solid var(--gold);background:linear-gradient(145deg,#1a3472aa,#0b132c 70%);border-radius:8px;box-shadow:inset 0 0 24px #112452,0 4px 12px #0005;overflow:hidden}
@@ -2173,9 +2131,6 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .radar-meta{padding:0 10px 14px}
 .chip{padding:8px;font-size:9px}}
 @media(prefers-reduced-motion:reduce){.sweep{animation:none}}
-.martingale-levels{display:grid;gap:4px;padding:8px 0 12px;border-bottom:1px solid #314369}
-.martingale-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;color:#e2eaff;font-size:11px}
-.martingale-row strong{color:var(--gold);font-variant-numeric:tabular-nums}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2187,6 +2142,9 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 #chartTarget{color:var(--gold)}
 #chartDistance{font-size:11px;margin-left:7px;white-space:nowrap;font-weight:700}
 #roundPriceCanvas{display:block;width:100%;height:clamp(290px,48vw,450px)}
+.martingale-levels{display:grid;gap:4px;padding:8px 0 12px;border-bottom:1px solid #314369}
+.martingale-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;color:#e2eaff;font-size:11px}
+.martingale-row strong{color:var(--gold);font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>
@@ -2218,7 +2176,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 <footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
-<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Cuenta de prueba individual</span><br>
+<br>BTC · Rondas de 15 minutos<br><span id="accountTypeLabel">Cuenta REAL sin conectar</span><br>
 <span class="green"><span id="feedStatus">● Esperando datos</span></span>
 </footer>
 </aside>
@@ -2241,7 +2199,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <strong class="green" id="executionModeLabel">● REAL</strong>
 </div>
 </header>
-<div class="demo"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
+<div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
 <div class="section-title">
 <b id="pageNum">01</b>
 <span id="pageTitle">Resumen</span>
@@ -2319,7 +2277,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 </article>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ INICIAR PRUEBA</button>
+<button class="primary" id="start" disabled>▶ INICIAR REAL</button>
 <button id="pause">Ⅱ PAUSAR</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
@@ -2362,7 +2320,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <h2>Control principal</h2>
 <div class="body">
 <div class="field">
-<label>Capital asignado al bot ($)<small><span id="cashLabel">Capital de esta prueba</span></small>
+<label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
 </label>
 <input type="number" name="balance" value="50" min="1" max="1000000" required>
 </div>
@@ -2374,7 +2332,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <input type="hidden" name="maxTrade" value="10">
 
 <div class="field">
-<label>Porcentaje del saldo por apuesta (%)<small>Se aplica cuando la martingala está apagada.</small></label>
+<label>Porcentaje del saldo por apuesta (%)</label>
 <select name="riskPct"><option value="5">5%</option><option value="10" selected>10%</option><option value="15">15%</option><option value="20">20%</option><option value="25">25%</option><option value="30">30%</option><option value="40">40%</option><option value="50">50%</option><option value="60">60%</option><option value="70">70%</option><option value="80">80%</option><option value="85">85%</option><option value="90">90%</option><option value="95">95%</option><option value="100">100%</option></select>
 </div>
 <div class="field">
@@ -2443,7 +2401,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </thead><tbody id="entriesRows"></tbody>
 </table>
 </div>
-<div class="empty" id="entriesEmpty">Sin entradas. Activa la simulación para comenzar.</div>
+<div class="empty" id="entriesEmpty">Aún no hay compras ejecutadas.</div>
 </article>
 </section>
 <section id="registro" class="page hidden">
@@ -2509,19 +2467,19 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <article class="panel">
 <h2>Conexión Kalshi</h2>
 <div class="body">
-<p class="muted">Con Dinero virtual encendido se prueba sin una cuenta real. Apaga el switch para usar la conexión REAL. Conectar verifica la cuenta y deja las entradas pausadas; INICIAR activa las operaciones.</p>
+<p class="muted">Conectar verifica la cuenta y deja las entradas pausadas; INICIAR activa las operaciones.</p>
 <div class="field">
 <label>Cuenta REAL de Kalshi</label>
 </div>
 <div class="field">
 <label>API Key ID</label>
-<input id="apiKey" class="wide" style="max-width:360px" type="text" placeholder="API Key ID del entorno elegido" autocomplete="off">
+<input id="apiKey" class="wide" style="max-width:360px" type="text" placeholder="API Key ID de Kalshi" autocomplete="off">
 </div>
 <div class="field">
 <label>Clave privada</label>
-<textarea id="privateKey" class="wide" style="max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM del entorno elegido" spellcheck="false" autocomplete="off"></textarea>
+<textarea id="privateKey" class="wide" style="max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
 </div>
-<p class="muted">Para reconectar tras reinicios, guarda una vez KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor. Las claves pegadas solo aquí duran hasta el reinicio. Al volver a la página se recupera la cuenta conectada en este servidor.</p>
+<p class="muted">Para reconectar tras reinicios, configura ALPHA_PASSWORD, KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor. Las claves pegadas solo aquí duran hasta el reinicio. Al volver a la página se recupera la cuenta conectada en este servidor.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
 </div>
 </article>
@@ -2543,7 +2501,7 @@ function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hi
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
-$('#start').onclick=()=>{if(current?.execution_mode==='live'&&!confirm('¿Iniciar el bot en tu cuenta REAL de Kalshi con los ajustes actuales?'))return;action('command',{command:'start'})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en el modo actual?'))action('command',{command:'close'})};
+$('#start').onclick=()=>{if(current?.execution_mode!=='live'||!confirm('¿Iniciar compras reales en Kalshi con los ajustes actuales?'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
 const form=$('#settings');
 let levelLayout='';
 function martingalePreview(){
@@ -2576,7 +2534,7 @@ form.onsubmit=e=>{
   if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
   action('settings',cfg);
 };
-$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}action('verify_demo',{environment:'live',accept_real:true,key_id,pem})};
+$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}action('connect_real',{environment:'live',accept_real:true,key_id,pem})};
 $('#exportCSV').onclick=()=>action('export');
 function setText(el,value){
   const text=String(value??'');
@@ -2798,11 +2756,11 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-setText($('#status'),s.status);setText($('#sideStatus'),s.running?'ACTIVO':'PAUSADO');$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?' · DATOS ACTIVOS':' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');setText($('#liveMessage'),(s.mode||'REAL')+' · '+s.message);const linked=!!s.execution_mode;setText($('#start'),s.execution_mode==='paper'?'▶ INICIAR PRUEBA':'▶ INICIAR REAL');$('#start').disabled=!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),s.execution_mode==='paper'?'Saldo virtual · sin cuenta real':(linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar'));for(const id of ['apiKey','privateKey','testApi'])$('#'+id).disabled=s.execution_mode==='paper';$('#positionNote').dataset.connected=String(linked);
+setText($('#status'),s.status);setText($('#sideStatus'),s.running?'ACTIVO':'PAUSADO');$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?' · DATOS ACTIVOS':' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');setText($('#liveMessage'),(s.mode||'REAL')+' · '+s.message);const linked=s.execution_mode==='live';$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');setText($('.mini-radar strong'),progress.toFixed(0)+'%');
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}net+=(value-p.entry*p.quantity)/100-p.entry_fee-s.settings.fee_cents_per_contract*p.quantity/100}
-setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));setText($('#unrealized'),marked?((net>0?'+':'')+money(net)):'—');$('#unrealized').style.color=marked&&s.positions.length?(net>0?'#34d399':net<0?'#f87171':'inherit'):'inherit';setText($('#positionNote'),s.positions.length?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(s.execution_mode==='live'?' · Cuenta: '+money(s.account_balance):' · virtual'));
+setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));setText($('#unrealized'),marked?((net>0?'+':'')+money(net)):'—');$('#unrealized').style.color=marked&&s.positions.length?(net>0?'#34d399':net<0?'#f87171':'inherit'):'inherit';setText($('#positionNote'),s.positions.length?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
@@ -2823,7 +2781,7 @@ function tick(){
     $('#radar').classList.add('paused');
   }
 }
-window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply&&reply.ok&&reply.kind==='verify_demo'){$('#privateKey').value=''}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}});
+window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply&&reply.ok&&reply.kind==='connect_real'){$('#privateKey').value=''}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}});
 window.addEventListener('resize',height);new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();
 
 </script></body></html>
@@ -2834,11 +2792,7 @@ class Controller:
         self.bot=bot
         self.connection_root=bot
         self.seen={}
-        self.connection={'message':('Prueba virtual · datos públicos; sin órdenes reales.' if getattr(bot,'execution_mode',None)=='paper' else 'REAL · Cuenta pendiente de conectar.')}
-        active=[]  # Explicit mode selection owns which ledger is shown.
-        if len(active)==1:
-            self.bot=active[0]
-            self.connection={'message':'Cuenta REAL recuperada.','environment':'live'}
+        self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
     def handle(self,event):
         if not isinstance(event,dict) or event.get('action')=='ack':
             return None
@@ -2852,10 +2806,12 @@ class Controller:
             payload=event.get('payload',{})
             if not isinstance(payload,dict):raise ValueError('Solicitud inválida.')
             if action=='command':
-                if getattr(self.bot,'execution_mode',None)!='paper' and not isinstance(self.bot,ConnectedBot):raise ValueError('Conecta la cuenta REAL de Kalshi antes de operar.')
+                if not isinstance(self.bot,ConnectedBot):raise ValueError('Conecta la cuenta REAL de Kalshi antes de operar.')
                 command=payload.get('command')
+                if command=='start' and payload.get('accept_real') is not True:
+                    raise ValueError('Confirma el inicio de las compras reales.')
                 self.bot.command(command)
-                reply['message']={'start':('Prueba virtual activada.' if getattr(self.bot,'execution_mode',None)=='paper' else 'Operaciones en Kalshi activadas.'),'pause':'Entradas pausadas; salidas vigiladas.',
+                reply['message']={'start':'Operaciones en Kalshi activadas.','pause':'Entradas pausadas; salidas vigiladas.',
                                   'close':'Cierre solicitado; esperando liquidez actual.'}[command]
             elif action=='settings':
                 self.bot.save_settings(payload);reply['saved_settings']=dict(self.bot.settings);reply['message']='Ajustes guardados. Meta acumulada: $'+str(self.bot.settings['daily_goal_dollars'])+' de ganancia; no se reinicia cada día.'
@@ -2863,8 +2819,7 @@ class Controller:
                 market=self.bot.feed.current();book=self.bot.feed.book(market['ticker'])
                 reply['message']='Kalshi responde: '+market['ticker']
                 self.connection={'message':'Consulta pública verificada: '+market['ticker'],'verified_at':stamp()}
-            elif action=='verify_demo':
-                if getattr(self.bot,'execution_mode',None)=='paper':raise ValueError('Apaga Dinero virtual antes de conectar una cuenta real.')
+            elif action=='connect_real':
                 self.auto_disabled=False
                 self.connection=_connect_kalshi(self,payload)
                 reply['message']=self.connection['message']
@@ -2886,7 +2841,7 @@ class Controller:
         except ValueError as e:
             reply.update(ok=False,message=str(e))
         except Exception as exc:
-            if action=='verify_demo':
+            if action=='connect_real':
                 stage=getattr(self,'connection_stage','preparar la conexión')
                 if isinstance(exc,ImportError):
                     message='Falta cryptography en el servidor. Añade cryptography>=43,<47 a requirements.txt y vuelve a desplegar.'
@@ -2898,7 +2853,7 @@ class Controller:
                 reply.update(ok=False,message=message)
             else:
                 reply.update(ok=False,message='No se pudo completar la operación. No se confirmó el cambio.')
-        if action=='verify_demo':
+        if action=='connect_real':
             self.connection={**self.connection,'message':reply['message'],
                              'state':'connected' if reply['ok'] else 'error','checked_at':stamp()}
         self.seen[event_id]=reply
@@ -2909,8 +2864,8 @@ class Controller:
         with self.bot.lock:
             result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
         result['connection']=self.connection.copy()
-        result['mode']='SIMULACIÓN' if getattr(self.bot,'execution_mode',None)=='paper' else 'REAL'
-        if getattr(self.bot,'execution_mode',None)!='paper' and not isinstance(self.bot,ConnectedBot):
+        result['mode']='REAL'
+        if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
             if result.get('status') != 'SIN DATOS':
                 result['message']='Lectura activa · conecta una cuenta solo para operar en real.'
@@ -2932,7 +2887,7 @@ def _saved_kalshi_credentials(secrets_source=None):
     return key_id,pem.replace('\\n','\n')
 
 def _auto_connect_saved(controller,credentials):
-    if getattr(controller,'auto_disabled',False) or isinstance(controller.bot,(ConnectedBot,PaperBot)):return
+    if getattr(controller,'auto_disabled',False) or isinstance(controller.bot,ConnectedBot):return
     key_id,pem=credentials
     if not key_id and not pem:return
     root=controller.connection_root
@@ -2958,17 +2913,9 @@ def _auto_connect_saved(controller,credentials):
 
 
 
-PAPER_RUNTIME_REVISION = "martingale_sim_kalshi_chart_v1"
-
-def _refresh_runtime_bot(root, paper_mode):
+def _refresh_runtime_bot(root):
     """Rebind cached resources after Streamlit re-executes class definitions."""
     with root.lock:
-        if paper_mode and getattr(root,"runtime_revision",None)==PAPER_RUNTIME_REVISION:
-            root.start_worker()
-            return root
-        root.__class__=PaperBot if paper_mode else Bot
-        if paper_mode:
-            root.runtime_revision=PAPER_RUNTIME_REVISION
         root.settings={key:root.settings.get(key,value) for key,value in DEFAULTS.items()}
         root.feed.__class__=MarketData
         for linked in getattr(root,'connected_accounts',{}).values():
@@ -2984,23 +2931,21 @@ def _refresh_runtime_bot(root, paper_mode):
 def _runtime_registry():
     # This module survives Streamlit script reruns and cache invalidation.
     import sys
-    candidate=types.ModuleType('_alpha_edge_runtime_app84_paper_only')
+    candidate=types.ModuleType('_alpha_edge_runtime_real_only')
     candidate.lock=threading.RLock()
     candidate.bots={}
     return sys.modules.setdefault(candidate.__name__,candidate)
 
 
-def _shared_runtime_bot(paper_mode):
+def _shared_runtime_bot():
     db=Path(os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
-    if paper_mode:
-        db=db.with_name(db.stem+'_paper_app84'+db.suffix)
     db=db.resolve()
     key=str(db)
     registry=_runtime_registry()
     with registry.lock:
         bot=registry.bots.get(key)
         if bot is not None:
-            return _refresh_runtime_bot(bot,paper_mode)
+            return _refresh_runtime_bot(bot)
         # Recover a worker from the preceding script version in this process.
         # Keep its ledger and file lock; never bypass a lock held elsewhere.
         matches={}
@@ -3008,7 +2953,7 @@ def _shared_runtime_bot(paper_mode):
             owner=getattr(getattr(worker,'_target',None),'__self__',None)
             held=getattr(owner,'_process_lock',None)
             if (owner is None or held is None or held.closed or
-                    type(owner).__name__ not in ('Bot','PaperBot')):
+                    type(owner).__name__ != 'Bot'):
                 continue
             if Path(held.name).resolve()==Path(key+'.lock'):
                 matches[id(owner)]=owner
@@ -3021,7 +2966,7 @@ def _shared_runtime_bot(paper_mode):
             if len(workers)>1:
                 raise RuntimeError('Hay motores antiguos duplicados. Reinicia la app una vez para cargar esta versión.')
             registry.bots[key]=bot
-            return _refresh_runtime_bot(bot,paper_mode)
+            return _refresh_runtime_bot(bot)
         db.parent.mkdir(parents=True,exist_ok=True)
         held=open(key+'.lock','a+')
         bot=None
@@ -3033,10 +2978,8 @@ def _shared_runtime_bot(paper_mode):
             else:
                 import fcntl
                 fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            bot=PaperBot(db) if paper_mode else Bot(db)
+            bot=Bot(db)
             bot._process_lock=held
-            if paper_mode:
-                bot.runtime_revision=PAPER_RUNTIME_REVISION
             bot.start_worker()
         except Exception:
             if bot is not None:
@@ -3073,17 +3016,19 @@ def streamlit_main():
         st.stop()
 
     try:
-        bot=_shared_runtime_bot(True)
+        bot=_shared_runtime_bot()
     except (OSError,RuntimeError):
         st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
         st.stop()
     controller=st.session_state.get('alpha_controller')
-    if controller is None or controller.bot is not bot:
+    if controller is None or controller.connection_root is not bot:
         controller=Controller(bot)
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
     controller.__class__=Controller
-    st.caption('MODO PRUEBA · SALDO VIRTUAL')
+    # Las claves compartidas del servidor se cargan solo en sesiones autenticadas.
+    if password and st.session_state.get('alpha_authenticated'):
+        _auto_connect_saved(controller,_saved_kalshi_credentials(st.secrets))
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
