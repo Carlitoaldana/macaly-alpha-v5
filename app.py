@@ -2317,11 +2317,50 @@ def _entry_route_checks(sig, seconds_left):
             if -sign*cushion>tolerance:
                 target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
                              and (all(ok for _,ok in current) or d3 == side))
+        # El UT cubre un solo indicador, incluso dentro de un requisito combinado.
+        technical_indicators = {
+            "Tendencia de 3 minutos a favor": [("structure", "tendencia 3m", d3 == side)],
+            "Fuerza de tendencia o RSI suficientes": [
+                ("adx_or_rsi", "ADX o RSI 3m", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
+            ],
+            "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
+            "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
+            "EMA de 1 minuto y precio actual a favor": [
+                ("trend", "EMA 1m", sig.get("ema") == ("BULL" if up else "BEAR")),
+                ("price_ema", "precio respecto a EMA9", live_ema * sign > 0),
+            ],
+            "RSI y momentum actuales a favor": [
+                ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
+                ("momentum", "momentum 3m", mom * sign >= .025),
+            ],
+            "MACD de 1 minuto y VWAP a favor": [
+                ("macd", "MACD 1m", m1 * sign > 0),
+                ("vwap", "VWAP", vw * sign >= .03),
+            ],
+            "VWAP y momentum actual respaldan la tendencia": [
+                ("vwap", "VWAP", vw > -.15 if up else vw < .15),
+                ("momentum", "momentum 3m", mom * sign >= .012),
+            ],
+            "RSI de 1 minuto y VWAP a favor": [
+                ("oscillator", "RSI 1m", r1 >= 52 if up else r1 <= 48),
+                ("vwap", "VWAP", vw * sign >= .05),
+            ],
+        }
         sides[side] = []
         for name,checks in routes:
+            missing = [label for label, ok in checks if not ok]
+            ut_replaced = None
+            if sig.get("ut_direction") == side and len(missing) == 1:
+                unmet = [(key, indicator) for key, indicator, ok
+                         in technical_indicators.get(missing[0], ()) if not ok]
+                if len(unmet) == 1:
+                    ut_replaced, indicator = unmet[0]
+                    checks = [(f"UT cubre {indicator}", True) if label == missing[0]
+                              else (label, ok) for label, ok in checks]
+                    name += " + UT"
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
                             ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"met":sum(bool(ok) for _,ok in checks),
+            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
 
@@ -2504,7 +2543,7 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
     return result
 
 
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None, market=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -2529,7 +2568,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         flow_context["valid"] = (flow_side in ("UP","DOWN") and
             float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
             float(whale.get("flow_strength") or 0)>=.20)
-    route_input = {"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
+    ut_direction = _round_ut_direction(df, live_price, market)
+    route_input = {"ut_direction":ut_direction, "rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
@@ -2569,7 +2609,9 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
-    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    selected = (min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced")))
+                if candidate else None)
+    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
@@ -2584,7 +2626,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"signal_routes":route_view,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 
 def build_presignal(sig, seconds_left):
@@ -2766,13 +2808,16 @@ def _direction_consistent(candidate, signal, active=None):
     if candidate not in ("UP", "DOWN"):
         return False
     families = _direction_evidence(signal)
-    if len(families) < 3:
-        return False
     agree = sum(v == candidate for v in families.values())
     oppose = len(families) - agree
+    ut_replaced = (signal or {}).get("ut_replaced")
     if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and oppose == 0
-    return agree >= 3 and agree > oppose
+        return agree >= 3 and oppose == 0 and not ut_replaced
+    if agree >= 3 and agree > oppose:
+        return True
+    return (agree == 2 and oppose == 0
+            and (signal or {}).get("ut_direction") == candidate
+            and (not ut_replaced or ut_replaced in ("trend", "structure", "oscillator", "momentum") and ut_replaced not in families))
 
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
@@ -2930,6 +2975,14 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["first_direction"] = candidate
         state["first_signal_time"] = now
         state["first_signal_seconds"] = seconds_left
+        if signal and signal.get("ut_direction") == candidate:
+            routes = (signal.get("signal_routes") or {}).get("sides", {}).get(candidate, ())
+            covered = next((label for route in routes if route["complete"] and route["name"] == signal.get("quality")
+                            for label, ok in route["checks"] if ok and label.startswith("UT cubre ")), None)
+            if covered:
+                state["first_signal_ut_note"] = covered
+            elif sum(side == candidate for side in _direction_evidence(signal).values()) == 2:
+                state["first_signal_ut_note"] = "UT completó el consenso técnico"
         state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
                                        else get_no_ask(market))
     state["pending_direction"] = None
@@ -3207,7 +3260,7 @@ def _background_history_loop(stop_event=None):
                 background_whale = None
             sig = build_signal(btc_df, target, seconds_left, live_price,
                                getattr(_BACKGROUND_PRICE_SOURCE, "value", None),
-                               whale=background_whale)
+                               whale=background_whale, market=market)
             if stop_event and stop_event.is_set():
                 break
             active_state = _background_update_state(active_state, sig, market, seconds_left)
@@ -3896,6 +3949,34 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     return markers
 
 
+def _round_ut_direction(df, live_price, market):
+    market = market or {}
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
+    now = pd.Timestamp.now(tz="UTC")
+    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
+        return None
+    bucket = now.floor("min")
+    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
+             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
+    if frame.empty:
+        return None
+    idx = frame.index[-1]
+    if live_price is not None and frame.at[idx, "time"] == bucket:
+        frame.at[idx, "close"] = live_price
+        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
+        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
+    markers = _chart_ut_markers(frame)
+    if not markers:
+        return None
+    marker = markers[-1]
+    if marker["time"] >= opened.timestamp():
+        return marker["direction"]
+    return None
+
+
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
     intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60}
     now = pd.Timestamp.now(tz="UTC")
@@ -4281,6 +4362,68 @@ def signal_requirement_view(sig, seconds_left):
     return _entry_route_checks(sig, seconds_left)
 
 
+def _signal_wait_message(sig, round_signal, seconds_left):
+    state = round_signal.get("round_state") or {}
+    status = round_signal.get("signal") or "Esperando datos del mercado"
+    if seconds_left is not None and seconds_left <= 0:
+        return "Ronda terminada", []
+    if sig.get("data_valid") is False or not state or seconds_left is None:
+        return status, []
+    if status == "Esperando lecturas en vivo de esta ronda":
+        return status, []
+    view = sig.get("signal_routes") or {}
+    if not view.get("valid"):
+        return "Esperando datos para calcular los indicadores", []
+
+    routes_by_side = view["sides"]
+    best = {
+        side: max(routes, key=lambda route: (route["met"] / route["total"], not route.get("ut_replaced")))
+        for side, routes in routes_by_side.items() if routes
+    }
+    candidate = sig.get("candidate")
+    preferred = "DOWN" if (sig.get("final_score") or 0) < 0 else "UP"
+    side = candidate if candidate in best else max(
+        best, key=lambda direction: (best[direction]["met"] / best[direction]["total"], direction == preferred),
+        default=None,
+    )
+    if side is None:
+        return status, []
+    route = next((item for item in routes_by_side[side] if item["name"] == sig.get("quality")
+                  and item["complete"]), best[side]) if candidate == side else best[side]
+    details = [f"Falta: {label}" for label, ok in route["checks"] if not ok]
+    details.extend(label for label, ok in route["checks"] if ok and label.startswith("UT cubre "))
+    ut_side = sig.get("ut_direction")
+    if not route.get("ut_replaced"):
+        details.append(f"UT de la ronda: {ut_side}" if ut_side else "UT: sin flecha en esta ronda")
+
+    structure = sig.get("structure_internal") or {}
+    opening = structure.get("opening_level_gate") or {}
+    levels = structure.get("level_decision") or {}
+    if status.startswith("Target cerca"):
+        details.insert(0, status)
+    elif side in opening.get("blocked", ()):
+        if opening.get("reason") == "LEVEL_DATA_INSUFFICIENT":
+            details.insert(0, "Faltan datos de soporte, resistencia o target")
+        else:
+            details.insert(0, "Falta ruptura de resistencia" if side == "UP" else "Falta ruptura de soporte")
+    elif levels.get("veto") == side or (structure.get(side.lower() + "_blocked") and levels.get("breakout") != side):
+        details.insert(0, "Resistencia limita UP" if side == "UP" else "Soporte limita DOWN")
+    elif sig.get("quality") == "EVIDENCIA CONTRADICTORIA":
+        details.insert(0, "UP y DOWN tienen evidencia al mismo tiempo")
+    elif sig.get("quality") == "NO TRADE · FILTRO IA":
+        details.insert(0, sig.get("ai_gate_reason") or "Filtro IA bloquea la señal")
+    elif candidate == side and not _direction_consistent(side, sig, state.get("active_direction")):
+        family_labels = {"trend": "EMA", "structure": "tendencia 3m", "oscillator": "RSI", "momentum": "momentum"}
+        evidence = _direction_evidence(sig)
+        missing = [label for family, label in family_labels.items() if evidence.get(family) != side]
+        details.insert(0, "Falta consenso: " + ", ".join(missing))
+    elif status.startswith("CONFIRMANDO"):
+        details.insert(0, "Esperando la siguiente lectura de confirmación")
+
+    heading = f"Evaluando {side}" if candidate == side else f"Ruta más cercana: {side}"
+    return heading + " · " + route["name"], details
+
+
 def render_signal_requirements(sig, round_signal, market, seconds_left, now=None):
     """One visual box for individual conditions; never changes confirmation."""
     view = signal_requirement_view(sig, seconds_left)
@@ -4401,7 +4544,7 @@ def live_dashboard():
 
     if btc_ok:
         sig = build_signal(
-            btc_df, target, seconds_left, live_btc_price, source, whale=whale
+            btc_df, target, seconds_left, live_btc_price, source, whale=whale, market=market
         )
     else:
         _TRACE_CONTEXT.build_id = None
@@ -4532,7 +4675,7 @@ def live_dashboard():
 
     # PRESEÑAL independiente: permanece visible toda la ronda y NO copia
     # las probabilidades oficiales.
-    ut = sig.get("ut_signal") or {}
+    ut_side = sig.get("ut_direction")
     pre = sig.get("presignal") or build_presignal(sig, seconds_left)
     pre_direction = pre["direction"]
     pre_percent = pre["percent"]
@@ -4638,7 +4781,7 @@ def live_dashboard():
     </div>'''
 
     # Filtra el aviso visual sin intervenir en la confirmación de señales.
-    ut_warning = active in ("UP", "DOWN") and ut.get("ut_short") in ("UP", "DOWN") and ut["ut_short"] != active
+    ut_warning = active in ("UP", "DOWN") and ut_side in ("UP", "DOWN") and ut_side != active
     show_weakness, weakness_reading = _show_weakness_warning(
         ticker, active, seconds_left, distance, speed10 if speed_ready else None,
         btc_ok and (ut_warning or round_signal.get("reversal")),
@@ -4667,8 +4810,24 @@ def live_dashboard():
 
 '''
 
+    wait_html = ""
+    ut_confirmation_note = (state or {}).get("first_signal_ut_note") if (state or {}).get("first_direction") == active else None
+    if active not in ("UP", "DOWN"):
+        wait_title, wait_details = _signal_wait_message(sig, round_signal, seconds_left)
+        wait_html = '<div class="rconf">' + html.escape(wait_title) + '</div>'
+        if wait_details:
+            wait_html += '<ul class="rwait-details">' + ''.join(
+                '<li>' + html.escape(line) + '</li>' for line in wait_details
+            ) + '</ul>'
+
     panel_html = f"""
 <style>
+.refapp .rwait-details {{
+  width:max-content;max-width:94%;box-sizing:border-box;margin:7px auto 4px;padding:8px 12px;
+  list-style:none;text-align:left;font-size:12px;line-height:1.42;color:#d7e4ed;
+  border:1px solid #294458;border-radius:12px;background:#0a1825;
+}}
+.refapp .rwait-details li + li {{margin-top:3px;}}
 /* app 31: conserve el encabezado dibujado en el fondo; solo un logo y titulo. */
 .refapp .rhead.jc-bg-header {{
   display:block!important;visibility:visible!important;position:relative!important;
@@ -4719,7 +4878,8 @@ def live_dashboard():
 
   <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
     <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
-    <div class="rconf">{'APOYO DEL MOTOR ' + str(confidence) + '%' if active in ('UP','DOWN') else round_signal["signal"]}</div>
+    {'<div class="rconf">APOYO DEL MOTOR ' + str(confidence) + '%</div>' if active in ('UP','DOWN') else wait_html}
+    {'<div><small>' + html.escape(ut_confirmation_note) + '</small></div>' if ut_confirmation_note else ''}
   </section>
 
   {weakness_html}
@@ -5114,10 +5274,10 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 
-def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None):
+def build_signal(df, target, seconds_left, live_price=None, price_source=None, whale=None, market=None):
     _TRACE_CONTEXT.build_id = None
     _TRACE_CONTEXT.build_payload = None
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale, market=market)
     sig["price_source"] = price_source
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(price_source)
                                 if live_price is not None else None)
@@ -5295,6 +5455,8 @@ _ALPHA_STABLE_PANEL = r"""
   let swimmingWhale;
   function showWhale(event) {
     if (!event || seenWhaleEvents.has(event) || swimmingWhale?.isConnected) return;
+    const presignal = root.querySelector('.presignal');
+    if (!presignal) return;
     seenWhaleEvents.add(event);
     const whale = document.createElement('div');
     swimmingWhale = whale;
@@ -5337,20 +5499,36 @@ _ALPHA_STABLE_PANEL = r"""
         ], {duration:1500, delay:index*35, iterations:Infinity});
       }
     });
-    const bounds = root.getBoundingClientRect();
-    const left = Math.max(inset, Math.min(innerWidth-width-inset, bounds.left+inset));
-    const right = Math.max(left, Math.min(innerWidth, bounds.right)-width-inset);
-    const panelVisible = Math.min(innerHeight,bounds.bottom)-Math.max(0,bounds.top) >= height+2*inset;
-    const top = panelVisible ? Math.max(inset,bounds.top+inset) : inset;
-    const bottom = Math.max(top, (panelVisible ? Math.min(innerHeight,bounds.bottom) : innerHeight)-height-inset);
     document.body.appendChild(whale);
-    const points = reduced ? [[right, top], [right, top]] :
-      [[left, top], [right, top], [right, bottom], [left, bottom], [left, top]];
-    const animation = whale.animate(points.map(([x, y], index) => ({
-      transform: `translate(${x}px, ${y}px) scaleX(${index < 2 ? -1 : 1})`,
-      opacity: index === points.length - 1 ? 0 : 1
-    })), {duration: reduced ? 1800 : 5200, easing:'linear'});
-    animation.onfinish = () => whale.remove();
+    const duration = 10000;
+    const started = performance.now();
+    const orbitPresignal = now => {
+      const elapsed = Math.max(0,now-started);
+      if (elapsed >= duration || !presignal.isConnected || !whale.isConnected) {
+        whale.remove();
+        return;
+      }
+
+      // Re-read the card position so the orbit follows it while the page scrolls.
+      const bounds = presignal.getBoundingClientRect();
+      const limitX = Math.max(inset,innerWidth-width-inset);
+      const left = Math.max(inset,Math.min(limitX,bounds.left-width/3));
+      const right = Math.max(left,Math.min(limitX,bounds.right-width*2/3));
+      const top = bounds.top-height*.72;
+      const bottom = Math.max(top,bounds.bottom-height*.62);
+      const points = [[left,top],[right,top],[right,bottom],[left,bottom],[left,top]];
+      const progress = elapsed/duration*4;
+      const edge = Math.floor(progress);
+      const fraction = progress-edge;
+      const [x0,y0] = points[edge];
+      const [x1,y1] = points[edge+1];
+      const x = reduced ? right : x0+(x1-x0)*fraction;
+      const y = reduced ? top : y0+(y1-y0)*fraction;
+      whale.style.transform = `translate(${x}px,${y}px) scaleX(${!reduced&&edge<2?-1:1})`;
+      whale.style.opacity = String(Math.min(1,(duration-elapsed)/420));
+      requestAnimationFrame(orbitPresignal);
+    };
+    orbitPresignal(started);
   }
   window.__alphaUpdatePanel = function(html, whaleEvent) {
     const template = document.createElement('template');
