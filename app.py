@@ -670,7 +670,9 @@ div[data-testid="stVerticalBlock"] {gap:.55rem;}
 
 
 /* ===== PRESEÑAL — CAPA VISUAL, NO TOCA EL MOTOR ===== */
-.presignal{margin:0 0 6px;padding:9px 10px;border:1px solid var(--precolor);border-radius:10px;background:linear-gradient(135deg,var(--prebg),rgba(8,18,27,.88));box-shadow:0 0 18px var(--preglow)}
+/* Evita la atenuación del panel durante las consultas del fragmento. */
+[data-testid="stElementContainer"][data-stale="true"]:has(#alpha-live-panel){opacity:1!important}
+.presignal{position:relative;overflow:visible!important;margin:0 0 6px;padding:9px 10px;border:1px solid var(--precolor);border-radius:10px;background:linear-gradient(135deg,var(--prebg),rgba(8,18,27,.88));box-shadow:0 0 18px var(--preglow)}
 .prehead{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .pretitle{font-size:8px;font-weight:950;letter-spacing:.55px;color:#b9c9db}
 .prebadge{font-size:6.5px;font-weight:900;color:var(--precolor);border:1px solid var(--precolor);border-radius:10px;padding:3px 7px}
@@ -888,6 +890,39 @@ section.main .block-container > * {
   z-index: 1 !important;
 }
 
+
+.presignal-whale{
+ position:absolute;z-index:5;width:56px;height:55px;pointer-events:none;
+ animation:presignal-orbit 10s linear both;
+ filter:drop-shadow(0 0 9px #38bdf8);
+}
+.presignal-whale span{font-size:48px;line-height:56px;}
+.presignal-whale i{
+ position:absolute;left:32px;top:12px;width:5px;height:8px;border-radius:80%;
+ background:linear-gradient(#d7f7ff,#39c9ff);
+ animation:presignal-spray 1.35s ease-out infinite;
+}
+.presignal-whale i:nth-of-type(1){--water-x:-16px;--water-y:-20px;}
+.presignal-whale i:nth-of-type(2){--water-x:0px;--water-y:-29px;animation-delay:.06s;}
+.presignal-whale i:nth-of-type(3){--water-x:16px;--water-y:-21px;animation-delay:.12s;}
+@keyframes presignal-orbit{
+ 0%{left:3px;top:-30px;opacity:1}
+ 25%{left:calc(100% - 57px);top:-30px}
+ 50%{left:calc(100% - 57px);top:calc(100% - 24px)}
+ 75%{left:3px;top:calc(100% - 24px)}
+ 96%{opacity:1}
+ 100%{left:3px;top:-30px;opacity:0}
+}
+@keyframes presignal-spray{
+ 0%{transform:translate(0,0) scale(.4);opacity:0}
+ 32%{transform:translate(var(--water-x),var(--water-y));opacity:1}
+ 75%,100%{transform:translate(calc(var(--water-x) * 1.25),-10px) scale(.5);opacity:0}
+}
+@media(prefers-reduced-motion:reduce){
+ .presignal-whale{left:calc(100% - 57px);top:-30px;animation-name:presignal-whale-fade}
+ .presignal-whale i{animation:none;transform:translate(var(--water-x),var(--water-y))}
+}
+@keyframes presignal-whale-fade{0%,96%{opacity:1}100%{opacity:0}}
 
 /* ALPHA EDGE: franjas interiores en TODOS los cuadros del panel.
    La capa es puramente decorativa y no intercepta clics. */
@@ -1916,9 +1951,8 @@ def get_coinbase_whale_flow(flow_state=None):
     }
 
 
-def _whale_animation_event(tape, active, market, now):
-    direction = {"UP": "COMPRA", "DOWN": "VENTA"}.get(active)
-    if not direction or not market:
+def _whale_animation_event(tape, market, now):
+    if not market:
         return None
     closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
     opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
@@ -1929,12 +1963,35 @@ def _whale_animation_event(tape, active, market, now):
     cutoff = max(opened.timestamp(), now - 30)
     trade = max(
         (row for row in tape if cutoff <= row["t"] <= now
-         and row["side"] == direction and row["notional"] >= WHALE_TRADE_MIN_USD),
+         and row["side"] in ("COMPRA", "VENTA") and row["notional"] >= WHALE_TRADE_MIN_USD),
         key=lambda row: (row["t"], row["id"]), default=None,
     )
     if trade:
-        return f"{market['ticker']}:{active}:trade:{trade['id']}"
+        return trade["id"], trade["side"]
     return None
+
+
+def _presignal_whale_html(event, ticker, state, now):
+    animation = state.get("_presignal_whale")
+    if animation is None or animation["ticker"] != ticker:
+        animation = {"ticker": ticker, "seen": set(), "started": None, "event": None}
+        state["_presignal_whale"] = animation
+    started = animation["started"]
+    if started is not None and now - started >= 11:
+        animation.update(started=None, event=None)
+        # Remove the finished element before the next event starts its orbit.
+        return ""
+    if started is None and event and event[0] not in animation["seen"]:
+        animation["seen"].add(event[0])
+        animation.update(started=now, event=event)
+    if animation["started"] is None:
+        return ""
+    side = "compradora" if animation["event"][1] == "COMPRA" else "vendedora"
+    return (
+        f'<div class="presignal-whale" role="status" aria-label="Ballena {side}">'
+        '<span aria-hidden="true">🐋</span><i aria-hidden="true"></i>'
+        '<i aria-hidden="true"></i><i aria-hidden="true"></i></div>'
+    )
 
 
 def compact_usd(value):
@@ -4056,10 +4113,6 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
             "updated": now.strftime("%H:%M:%S UTC"),
             "age": max(0, stamp-rows[-1]["t"]) if rows else None}
 
-def render_neon_chart(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
-    payload = _neon_payload(df, live_price, target, active, timeframe, sig, whale, market, round_df)
-    return _NEON_HTML.replace("__PAYLOAD__", json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"))
-
 _NEON_HTML = r'''<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 *{box-sizing:border-box}body{margin:0;background:#06121a;color:#e8edf6;font-family:Inter,system-ui,sans-serif}button,summary{-webkit-tap-highlight-color:transparent}button{font:inherit;cursor:pointer}.panel{box-shadow:0 0 18px #00dfb555,inset 0 0 16px #00dfb518;border:1px solid #00dfb5;border-radius:27px;overflow:hidden;background:radial-gradient(ellipse at 95% 0,rgba(0,100,85,.12),transparent 40%),#06121a;box-shadow:inset 0 0 18px #7b3de31c,0 0 12px #9b54ff20;margin:4px 3px}.header{padding:24px 21px 17px;display:flex;align-items:start;justify-content:space-between;gap:8px}.header h2{margin:0;font-size:25px;letter-spacing:-.8px}.sub{color:#949bb6;font-size:11px;font-weight:700;letter-spacing:1px;margin-top:8px}.price{font-size:25px;letter-spacing:-1px;font-weight:900;color:#00dfb5;text-shadow:0 0 19px #00e4ba40}.live{font-size:10px;color:#00dfb5;text-align:right;margin-top:7px}.cards{padding:0 20px 20px;display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{min-height:104px;padding:17px;border:1px solid #35324d;border-radius:19px;background:linear-gradient(130deg,#0c1421,#080a14)}.card .label{font-size:10px;letter-spacing:1.8px;font-weight:800;color:#7c879d}.card strong{font-size:24px;display:block;margin-top:10px;line-height:1.2}.card small{color:#7e8b9f;font-size:10px;display:block;margin-top:8px}.purple{color:#c080ff}.cyan{color:#54d5f7}.green{color:#00dfb5}.red{color:#e64b4b}.status{font-size:17px!important}.signal{border-color:#9e355b;background:linear-gradient(120deg,#21101e55,#0b0a15)}details{border-top:1px solid #26303c;border-bottom:1px solid #26303c;border-radius:20px;margin:0 0 12px;background:#070c14}summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:22px 20px;font-size:14px;font-weight:850;letter-spacing:.5px}summary::-webkit-details-marker{display:none}summary small{font-size:9px;color:#758894;margin-left:auto;max-width:170px;letter-spacing:1px}summary:after{content:'+';color:#00dfb5;font-size:24px}details[open]>summary:after{content:'−'}.detail{padding:18px 20px 20px;border-top:1px solid #19232e}.detail h3{font-size:13px;margin:0 0 5px}.note{font-size:10px;color:#7e8b9f;line-height:1.7}.watch{font-size:14px;font-weight:800;color:#ffd057;padding:15px 0}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:9px}.metric{border:1px solid #1c2733;background:#080d17;padding:15px;border-radius:13px}.metric small{display:block;color:#8692a9;font-size:10px;font-weight:750;letter-spacing:.4px}.metric b{display:block;font-size:20px;margin-top:9px}.bars{margin:20px 0}.bar{display:flex;gap:12px;align-items:center;font-size:10px;color:#8b96ac;margin:12px 0}.track{height:7px;background:#19202c;border-radius:8px;flex:1}.track i{height:100%;display:block;border-radius:8px}.bar b{width:65px;text-align:right}.count{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.count .metric{display:flex;align-items:center;justify-content:space-between;gap:6px}.count b{font-size:29px}.difference{margin-top:10px;display:flex;justify-content:space-between;align-items:center}.difference b{font-size:24px}.tools{padding:0 20px}.tools h3{font-size:12px;color:#7f8ca6;letter-spacing:2px;margin:15px 0 12px}.toggles{display:flex;flex-wrap:wrap;gap:9px}.toggle{padding:11px 13px;border:1px solid #23685e;border-radius:30px;background:#130f24;color:#e3e3f5;font-size:11px;font-weight:750}.toggle:before{content:'●';color:var(--c);margin-right:8px;text-shadow:0 0 11px var(--c)}.toggle span{font-size:9px;color:#9390a7;margin-left:6px}.toggle.off{opacity:.4}.legend{font-size:10px;color:#99a4bd;margin:16px 0 10px;display:flex;gap:10px;flex-wrap:wrap;font-weight:700}.canvas{position:relative;width:100%;touch-action:none;cursor:grab}.canvas svg{display:block;width:100%;height:auto;user-select:none}.floatcounts{display:flex;gap:10px;padding:0 20px;margin-top:4px}.floatcounts div{flex:1;border:1px solid #00dfb5;border-radius:14px;padding:10px;color:#00dfb5;font-size:11px;font-weight:800}.floatcounts div:last-child{border-color:#e64b4b;color:#e64b4b}.floatcounts b{font-size:22px;margin-left:8px}.chartnav{display:flex;align-items:center;gap:8px;padding:10px 20px;border-top:1px solid #202738;flex-wrap:wrap}.chartnav button{border:1px solid #393254;border-radius:8px;color:#bec2d6;background:#0e1421;padding:6px 11px;font-size:11px}.chartnav span{font-size:10px;color:#7b879d;margin-left:auto}.tooltip{min-height:33px;padding:6px 20px;color:#aab6cc;font-size:10px;line-height:1.6}.footer{font-size:9px;line-height:1.6;color:#7c889e;padding:10px 20px 18px}.empty{padding:80px 20px;text-align:center;color:#95a0b6}@media(max-width:460px){.header{padding:20px 16px 16px}.header h2,.price{font-size:22px}.cards{grid-template-columns:1fr;padding:0 16px 18px}.card{min-height:106px}.card strong{font-size:25px}.tools,.detail{padding-left:16px;padding-right:16px}summary{padding:20px 16px;font-size:13px}summary small{max-width:135px;font-size:8px}.toggle{padding:10px 12px}.count .metric{padding:10px}.count small{font-size:8px}.count b{font-size:25px}.metric b{font-size:20px}}
@@ -4156,6 +4209,8 @@ let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,}
 function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
 function refreshLabels(){
+$('signal').textContent=D.signal==='UP'?'▲ UP':D.signal==='DOWN'?'▼ DOWN':'ESPERANDO';
+$('signal').className=D.signal==='UP'?'green':D.signal==='DOWN'?'red':'cyan';
 $('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':isSubminute(D.timeframe)?'ESPERANDO OPERACIONES':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+(isSubminute(D.timeframe)?' · OPERACIONES OBSERVADAS':' · VELAS REALES');
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
@@ -4310,7 +4365,10 @@ function redrawData(preserve=true){
   if(oldRange&&preserve){
    let shift=0;
    if(oldLast&&newC[newN-1].time>oldLast.time&&following){
-    shift=newN-1+liveRightOffset-oldRange.to;
+    scale.setVisibleLogicalRange(oldRange);
+    scale.scrollToPosition(liveRightOffset, !matchMedia('(prefers-reduced-motion: reduce)').matches);
+    applyingData=false;
+    return;
    }else if(oldLast){
     // When the oldest bar drops off, preserve visible timestamps in history.
     const reference=oldCandles[Math.min(oldCandles.length-1,Math.max(0,Math.round(oldRange.from)))];
@@ -4601,10 +4659,11 @@ def live_dashboard():
         else None
     )
 
+    whale_now = time.time()
     whale_event = None
-    if whale is not None and state and state.get("ticker") == ticker:
+    if whale is not None:
         whale_event = _whale_animation_event(
-            st.session_state.get("whale_flow_tape", []), active, market, time.time(),
+            st.session_state.get("whale_flow_tape", []), market, whale_now,
         )
 
     # Read-only notices. These do not alter the official UP/DOWN or trading.
@@ -4692,7 +4751,9 @@ def live_dashboard():
 
     pre_badge = "COINCIDE CON LA SEÑAL" if active in ("UP", "DOWN") and pre_direction == active else "DIFIERE DE LA SEÑAL" if active in ("UP", "DOWN") and pre_direction in ("UP", "DOWN") else "OBSERVANDO"
 
+    whale_html = _presignal_whale_html(whale_event, ticker, st.session_state, whale_now)
     pre_html = f'''<section class="presignal" style="--precolor:{pre_color};--prebg:{pre_bg};--preglow:{pre_glow}">
+      {whale_html}
       <div class="prehead"><span class="pretitle">PRESEÑAL</span><span class="prebadge">{pre_badge}</span></div>
       <div class="premain"><span class="predirection">{pre_label}</span><span class="prepercent">{pre_percent}%</span></div>
       <div class="prebar"><b style="width:{pre_percent}%"></b></div>
@@ -4876,7 +4937,7 @@ def live_dashboard():
     <a class="jc-bg-gear-hitbox" href="?page=settings" target="_self" aria-label="Abrir ajustes" title="Ajustes"></a>
   </header>
 
-  <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}" data-official-signal="{hero_word}">
+  <section class="rhero {'waiting' if active not in ('UP','DOWN') else ''}">
     <div class="rsignal"><span class="cssarrow"></span><span>{hero_word}</span></div>
     {'<div class="rconf">APOYO DEL MOTOR ' + str(confidence) + '%</div>' if active in ('UP','DOWN') else wait_html}
     {'<div><small>' + html.escape(ut_confirmation_note) + '</small></div>' if ut_confirmation_note else ''}
@@ -4933,7 +4994,10 @@ def live_dashboard():
 </div>
 <div class="ticker">{html.escape(str(ticker))} • SCORE {sig["final_score"]:+.2f}</div>
 """
-    _publish_main_panel(panel_html, whale_event)
+    # Un bloque HTML del fragmento. React vuelve a renderizar los datos en
+    # el mismo lugar, sin una segunda rutina que monte o actualice el panel.
+    panel_markup = " ".join(line.strip() for line in panel_html.splitlines())
+    st.markdown('<div id="alpha-live-panel">' + panel_markup + '</div>', unsafe_allow_html=True)
 
     # Panel neón: capa visual independiente. No altera el motor de señales.
     if btc_ok:
@@ -5015,18 +5079,14 @@ def live_dashboard():
         )
         try:
             chart_df = btc_df if chart_timeframe in ("15s", "30s", "1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
-            chart_html = render_neon_chart(
-                chart_df, coinbase_live_price if coinbase_live_ok else None,
-                target, active, chart_timeframe, sig, whale, market, btc_df,
-            )
             # Keep the chart in its permanent host outside this 2-second fragment.
             # Send only new JSON payload; never recreate the iframe on each refresh.
             chart_payload = _neon_payload(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df,
             )
-            st.session_state["_alpha_chart_html_initial"] = chart_html
             payload_script = json.dumps(chart_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
+            st.session_state["_alpha_chart_payload"] = payload_script
             st.html(
                 "<script>window.__alphaNextChart=" + payload_script + ";"
                 "if(window.__alphaPushChart)window.__alphaPushChart(window.__alphaNextChart);</script>",
@@ -5399,159 +5459,6 @@ def render_signal_trace_page():
 
 
 
-def _publish_main_panel(panel_html, whale_event):
-    # Streamlit redraws fragment elements on each tick. Send updates from here
-    # and keep the visible panel outside the fragment.
-    st.session_state["_alpha_main_panel_html"] = panel_html
-    update = json.dumps({"markup": panel_html, "whaleEvent": whale_event}).replace("<", "\\u003c")
-    st.html(
-        '<script>window.__alphaPendingPanel = ' + update + ';'
-        'window.__alphaUpdatePanel?.();</script>',
-        unsafe_allow_javascript=True,
-    )
-
-
-_ALPHA_PANEL_EFFECTS = r"""
-<script>
-(function () {
-  const getPanelRoot = () => document.getElementById('alpha-stable-panel');
-  function syncOfficialSignal() {
-    const frame = document.querySelector('#alpha-chart-stable-host iframe');
-    const label = frame?.contentDocument?.getElementById('signal');
-    if (!label) return;
-    const side = getPanelRoot()?.querySelector('.rhero')?.dataset.officialSignal;
-    const text = side === 'UP' ? '▲ UP' : side === 'DOWN' ? '▼ DOWN' : 'ESPERANDO';
-    if (label.textContent !== text) {
-      label.textContent = text;
-      label.className = side === 'UP' ? 'green' : side === 'DOWN' ? 'red' : 'cyan';
-    }
-  }
-  window.__alphaSyncOfficialSignal = syncOfficialSignal;
-  const seenWhaleEvents = new Set();
-  let swimmingWhale;
-  function showWhale(event) {
-    if (!event || seenWhaleEvents.has(event) || swimmingWhale?.isConnected) return;
-    if (!getPanelRoot()?.querySelector('.presignal')) return;
-    seenWhaleEvents.add(event);
-    const whale = document.createElement('div');
-    swimmingWhale = whale;
-    whale.setAttribute('role', 'status');
-    whale.setAttribute('aria-label', event.includes(':UP:') ? 'Ballenazo comprador' : 'Ballenazo vendedor');
-    const width = 60, height = 78, inset = 8;
-    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    Object.assign(whale.style, {
-      position:'fixed', top:'0', left:'0', zIndex:'2147483640', pointerEvents:'none',
-      width:width+'px', height:height+'px', textAlign:'center',
-      filter:'drop-shadow(0 0 10px #38bdf8)'
-    });
-    const icon = document.createElement('span');
-    icon.textContent = '🐋';
-    icon.setAttribute('aria-hidden', 'true');
-    Object.assign(icon.style, {
-      position:'absolute', left:'0', bottom:'0', width:'100%', fontSize:'48px', lineHeight:'56px'
-    });
-    whale.appendChild(icon);
-
-    const spray = [[-17,-20,5],[-9,-27,5],[0,-31,6],[9,-26,5],[17,-19,4]];
-    spray.forEach(([x,y,size], index) => {
-      const drop = document.createElement('span');
-      drop.setAttribute('aria-hidden','true');
-      Object.assign(drop.style, {
-        position:'absolute', left:'35px', top:'35px', width:size+'px', height:(size+3)+'px',
-        borderRadius:'60%', background:'linear-gradient(#d7f7ff,#39c9ff)',
-        opacity:reduced ? '.9' : '0'
-      });
-      whale.appendChild(drop);
-      if (reduced) {
-        drop.style.transform = `translate(${x}px,${y}px)`;
-      } else {
-        drop.animate([
-          {transform:'translate(0,0) scale(.4)', opacity:0},
-          {transform:`translate(${x*.4}px,${y*.7}px) scale(1)`, opacity:1, offset:.23},
-          {transform:`translate(${x}px,${y}px) scale(.85)`, opacity:.95, offset:.43},
-          {transform:`translate(${x*1.25}px,${y*.35}px) scale(.55)`, opacity:0, offset:.72},
-          {opacity:0}
-        ], {duration:1500, delay:index*35, iterations:Infinity});
-      }
-    });
-    document.body.appendChild(whale);
-    const duration = 10000;
-    const started = performance.now();
-    const orbitPresignal = now => {
-      const elapsed = Math.max(0,now-started);
-      const presignal = getPanelRoot()?.querySelector('.presignal');
-      if (elapsed >= duration || !presignal || !whale.isConnected) {
-        whale.remove();
-        return;
-      }
-
-      // Re-read the card position so the orbit follows it while the page scrolls.
-      const bounds = presignal.getBoundingClientRect();
-      const limitX = Math.max(inset,innerWidth-width-inset);
-      const left = Math.max(inset,Math.min(limitX,bounds.left-width/3));
-      const right = Math.max(left,Math.min(limitX,bounds.right-width*2/3));
-      const top = bounds.top-height*.72;
-      const bottom = Math.max(top,bounds.bottom-height*.62);
-      const points = [[left,top],[right,top],[right,bottom],[left,bottom],[left,top]];
-      const progress = elapsed/duration*4;
-      const edge = Math.floor(progress);
-      const fraction = progress-edge;
-      const [x0,y0] = points[edge];
-      const [x1,y1] = points[edge+1];
-      const x = reduced ? right : x0+(x1-x0)*fraction;
-      const y = reduced ? top : y0+(y1-y0)*fraction;
-      whale.style.transform = `translate(${x}px,${y}px) scaleX(${!reduced&&edge<2?-1:1})`;
-      whale.style.opacity = String(Math.min(1,(duration-elapsed)/420));
-      requestAnimationFrame(orbitPresignal);
-    };
-    orbitPresignal(started);
-  }
-  function patchChildren(current, next) {
-    const incoming = Array.from(next.childNodes);
-    for (const [index, node] of incoming.entries()) {
-      const existing = current.childNodes[index];
-      if (!existing) {
-        current.appendChild(node.cloneNode(true));
-      } else if (existing.isEqualNode(node)) {
-        continue;
-      } else if (existing.nodeType !== node.nodeType || existing.nodeName !== node.nodeName) {
-        existing.replaceWith(node.cloneNode(true));
-      } else if (node.nodeType === Node.ELEMENT_NODE) {
-        for (const attribute of Array.from(existing.attributes)) {
-          if (!node.hasAttributeNS(attribute.namespaceURI, attribute.localName)) {
-            existing.removeAttributeNS(attribute.namespaceURI, attribute.localName);
-          }
-        }
-        for (const attribute of node.attributes) {
-          if (existing.getAttributeNS(attribute.namespaceURI, attribute.localName) !== attribute.value) {
-            existing.setAttributeNS(attribute.namespaceURI, attribute.name, attribute.value);
-          }
-        }
-        patchChildren(existing, node);
-      } else {
-        existing.nodeValue = node.nodeValue;
-      }
-    }
-    while (current.childNodes.length > incoming.length) current.lastChild.remove();
-  }
-
-  window.__alphaUpdatePanel = function() {
-    const panel = getPanelRoot();
-    const update = window.__alphaPendingPanel;
-    if (!panel || !update) return;
-
-    const template = document.createElement('template');
-    template.innerHTML = update.markup;
-    patchChildren(panel, template.content);
-    window.__alphaPendingPanel = null;
-    showWhale(update.whaleEvent);
-    syncOfficialSignal();
-  };
-  window.__alphaUpdatePanel();
-})();
-</script>
-"""
-
 # =========================================================
 # ALERTAS RECIENTES — observación de primeras confirmaciones
 # No propone, confirma, retira ni cambia una señal del motor.
@@ -5811,51 +5718,46 @@ if page == "signal_trace":
 elif page == "settings":
     render_history_page()
 else:
-    main_panel = st.container()
     live_dashboard()
-    # Mount complete HTML once, ahead of the live controls. The first render
-    # does not depend on JavaScript or on a message from an earlier fragment.
-    main_panel.html(
-        '<div id="alpha-stable-panel">' + st.session_state["_alpha_main_panel_html"] + '</div>'
-        + _ALPHA_PANEL_EFFECTS,
+    # Persistent chart host: not within the periodic Streamlit fragment.
+    # Keep an empty chart available if the first feed read fails.
+    initial_payload = st.session_state.get("_alpha_chart_payload")
+    if initial_payload is None:
+        empty = pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"], dtype=float)
+        payload = _neon_payload(empty, None, None, None, "1m", {}, None)
+        initial_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    initial_html = _NEON_HTML.replace("__PAYLOAD__", initial_payload)
+    safe_html = json.dumps(initial_html, ensure_ascii=False).replace("<", "\\u003c")
+    st.html(
+        '<div id="alpha-chart-stable-host" style="width:100%;min-height:0"></div>'
+        '<script>(function(){'
+        'const host=document.getElementById("alpha-chart-stable-host");'
+        'if(!host)return;'
+        'let frame=host.querySelector("iframe");'
+        'if(!frame){frame=document.createElement("iframe");'
+        'frame.setAttribute("title","Gráfica BTC interactiva");'
+        'frame.style.cssText="width:100%;height:1830px;border:0;display:block;background:#06121a";'
+        'frame.setAttribute("scrolling","yes");'
+        'frame.srcdoc=' + safe_html + ';host.appendChild(frame);}'
+        'window.__alphaPushChart=function(payload){'
+        'window.__alphaNextChart=payload;'
+        'if(frame.contentWindow)frame.contentWindow.postMessage({kind:"alpha-chart-update",payload:payload},"*");'
+        '};'
+        'function fitChartHeight(){try{'
+        'const panel=frame.contentDocument&&frame.contentDocument.querySelector(".panel");'
+        'if(!panel)return;const pixels=Math.max(360,Math.ceil(panel.getBoundingClientRect().bottom+8));'
+        'if(frame.style.height!==pixels+"px")frame.style.height=pixels+"px";'
+        '}catch(e){}}'
+        'window.addEventListener("resize",fitChartHeight);'
+        'frame.addEventListener("load",function(){'
+        'if(window.__alphaNextChart)window.__alphaPushChart(window.__alphaNextChart);'
+        'fitChartHeight();try{const panel=frame.contentDocument.querySelector(".panel");'
+        'if(panel)new ResizeObserver(fitChartHeight).observe(panel);}catch(e){}'
+        '});'
+        'if(window.__alphaNextChart)window.__alphaPushChart(window.__alphaNextChart);'
+        '})();</script>',
         unsafe_allow_javascript=True,
     )
-    # Persistent chart host: not within the periodic Streamlit fragment.
-    # Initial srcdoc contains the complete original chart markup and controls.
-    initial_html = st.session_state.get("_alpha_chart_html_initial")
-    if initial_html:
-        safe_html = json.dumps(initial_html, ensure_ascii=False).replace("<", "\\u003c")
-        st.html(
-            '<div id="alpha-chart-stable-host" style="width:100%;min-height:0"></div>'
-            '<script>(function(){'
-            'const host=document.getElementById("alpha-chart-stable-host");'
-            'if(!host)return;'
-            'let frame=host.querySelector("iframe");'
-            'if(!frame){frame=document.createElement("iframe");'
-            'frame.setAttribute("title","Gráfica BTC interactiva");'
-            'frame.style.cssText="width:100%;height:1830px;border:0;display:block;background:#06121a";'
-            'frame.setAttribute("scrolling","yes");'
-            'frame.srcdoc=' + safe_html + ';host.appendChild(frame);}'
-            'window.__alphaPushChart=function(payload){'
-            'window.__alphaNextChart=payload;'
-            'if(frame.contentWindow)frame.contentWindow.postMessage({kind:"alpha-chart-update",payload:payload},"*");'
-            '};'
-            'function fitChartHeight(){try{'
-            'const panel=frame.contentDocument&&frame.contentDocument.querySelector(".panel");'
-            'if(!panel)return;const pixels=Math.max(360,Math.ceil(panel.getBoundingClientRect().bottom+8));'
-            'if(frame.style.height!==pixels+"px")frame.style.height=pixels+"px";'
-            '}catch(e){}}'
-            'window.addEventListener("resize",fitChartHeight);'
-            'frame.addEventListener("load",function(){'
-            'if(window.__alphaSyncOfficialSignal)window.__alphaSyncOfficialSignal();'
-            'if(window.__alphaNextChart)window.__alphaPushChart(window.__alphaNextChart);'
-            'fitChartHeight();try{const panel=frame.contentDocument.querySelector(".panel");'
-            'if(panel)new ResizeObserver(fitChartHeight).observe(panel);}catch(e){}'
-            '});'
-            'if(window.__alphaNextChart)window.__alphaPushChart(window.__alphaNextChart);'
-            '})();</script>',
-            unsafe_allow_javascript=True,
-        )
 
     st.markdown(_RECENT_ALERTS_HOST, unsafe_allow_html=True)
     recent_alerts_panel()
