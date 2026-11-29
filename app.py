@@ -33,7 +33,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "ut_app58_56262de0955c"
+SIGNAL_ENGINE_REVISION = "app129_ut_round_v1"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -318,7 +318,7 @@ def get_no_ask(market):
         return max(0.0, min(1.0, 1.0 - yes_bid))
     return None
 
-def _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol):
+def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
     """Directional persistence / exhaustion in comparable ATR units.
 
     Informational internally; never imposes a permanent UP/DOWN lock.
@@ -339,15 +339,14 @@ def _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol):
     recent = float(np.sum(changes[-2:])) / atr
     previous = float(np.sum(changes[-5:-2])) / atr
     m3 = float(np.clip(price * mom3 / 100.0 / atr, -3, 3))
-    m5 = float(np.clip(price * mom5 / 100.0 / atr, -3, 3))
     m15 = float(np.clip(price * mom15 / 100.0 / atr, -3, 3))
     volume = float(np.clip(rvol, 0, 3)) if np.isfinite(rvol) else 1.0
     # No invented dollar target: these are dimensionless internal strengths.
-    trend = .48 * m3 + .32 * m5 + .20 * m15
+    trend = .80 * m3 + .20 * m15
     strength = float(np.clip(trend * (.75 + .25 * efficiency) *
                              (.90 + .10 * min(volume, 1.5)), -3, 3))
-    exhaust_up = (previous > .35 and recent < -.10) or (m5 > .35 and m3 < -.12)
-    exhaust_down = (previous < -.35 and recent > .10) or (m5 < -.35 and m3 > .12)
+    exhaust_up = (previous > .35 and recent < -.10) or (m3 > .35 and recent < -.12)
+    exhaust_down = (previous < -.35 and recent > .10) or (m3 < -.35 and recent > .12)
     return {"up": max(0., strength), "down": max(0., -strength),
             "exhaust_up": bool(exhaust_up), "exhaust_down": bool(exhaust_down),
             "reliable": True, "efficiency": round(float(efficiency), 3),
@@ -583,69 +582,33 @@ def _reset_withdrawal(state):
     state.update(withdraw_direction=None, withdraw_source=None, withdraw_count=0,
                  withdraw_since=None, withdraw_last_at=None, retention_warning=None)
 
-def _round_opening_crosscheck(state, candidate, signal, now, market):
-    """Confirm the first signal with distinct live observations of this round.
-
-    The rolling window is evidence, not a timer that automatically releases a
-    signal. Source timestamps prevent cached prices from counting twice.
-    """
-    def wait(reason):
-        state["opening_conflict"] = reason
-        return None
-    start = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    if pd.isna(start) and not pd.isna(end):
-        start = end - pd.Timedelta(minutes=15)
-    source = signal.get("price_source")
-    target = _plan_number(get_target_from_market(market))
-    key = [str(start), str(end), source, target, candidate]
-    if state.get("opening_market_key") != key:
-        state.update(opening_market_key=key, opening_market_samples=[])
-    price = _plan_number(signal.get("price"))
-    observed = getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
-    stamp = pd.Timestamp(now).timestamp()
-    if (pd.isna(start) or pd.isna(end) or target is None or price is None
-            or price <= 0 or candidate not in ("UP", "DOWN")
-            or signal.get("data_valid") is False or observed is None):
-        state["opening_market_samples"] = []
-        return wait("Esperando lecturas nuevas del mercado")
-    observed = float(observed)
-    if not np.isfinite(observed) or not start.timestamp() <= observed <= stamp:
-        state["opening_market_samples"] = []
-        return wait("Esperando precio de esta ronda")
-    if stamp-observed > SIGNAL_CONFIRM_MAX_GAP:
-        state["opening_market_samples"] = []
-        return wait("Esperando precio actualizado")
-    tape = state.get("opening_market_samples") or []
-    if tape and (observed < tape[-1][0] or observed-tape[-1][0] > SIGNAL_CONFIRM_MAX_GAP):
-        tape = []
-    tape = [x for x in tape if 0 <= stamp-x[0] <= 16]
-    if not tape or observed-tape[-1][0] >= SIGNAL_CONFIRM_INTERVAL:
-        tape = tape + [[observed, price]]
-    state["opening_market_samples"] = tape
-    if len(tape) < 4 or tape[-1][0]-tape[0][0] < 6:
-        return wait("Analizando lecturas nuevas de esta ronda")
-    prices = [x[1] for x in tape]
-    sign = 1 if candidate == "UP" else -1
-    steps = [sign*(b-a) for a,b in zip(prices, prices[1:])]
-    travel = sum(abs(x) for x in steps)
-    net = sum(steps)
-    split = len(tape)//2
-    recent = sign*(prices[-1]-prices[split])
-    if (travel <= 0 or net/travel < .60 or recent <= 0
-            or sum(x > 0 for x in steps)/len(steps) < .60 or steps[-1] < 0):
-        return wait("Movimiento sin respaldo suficiente para " + candidate)
-    # Repeated target crossings indicate indecision rather than confirmation.
-    sides = [1 if p > target else -1 for p in prices if p != target]
-    if sum(a != b for a,b in zip(sides, sides[1:])) > 1:
-        return wait("Precio indeciso alrededor del target")
-    gap = sign*(target-price)
-    velocity = min(net/(tape[-1][0]-tape[0][0]),
-                   recent/(tape[-1][0]-tape[split][0]))
-    remaining = end.timestamp()-stamp
-    if gap > 0 and velocity*remaining < gap:
-        return wait("Movimiento insuficiente frente al target")
+def _round_opening_crosscheck(state, candidate, signal, market, now):
+    """Validate the live price used for this round’s first signal."""
     state["opening_conflict"] = None
+    if state.get("first_direction") in ("UP", "DOWN"):
+        return candidate
+
+    signal = signal or {}
+    market = market or {}
+    price = _plan_number(signal.get("price"))
+    distance = _plan_number(signal.get("distance"))
+    observed = _plan_number(signal.get("price_observed_at"))
+    source = signal.get("price_source")
+    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(end):
+        opened = end - pd.Timedelta(minutes=15)
+
+    if (signal.get("data_valid") is False or source not in ("COINBASE", "KALSHI LIVE")
+            or price is None or price <= 0 or distance is None or observed is None or pd.isna(opened) or pd.isna(end)
+            or not opened.timestamp() <= observed < end.timestamp()
+            or not 0 <= now.timestamp() - observed <= SIGNAL_CONFIRM_MAX_GAP):
+        state["opening_conflict"] = "Esperando lecturas en vivo de esta ronda"
+        return None
+
+    if candidate not in ("UP", "DOWN"):
+        state["opening_conflict"] = "Esperando una dirección clara"
+        return None
     return candidate
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
@@ -772,15 +735,21 @@ def _entry_route_checks(signal, seconds_left):
 # --- APP 84 STRUCTURAL SIGNAL BRAIN ---
 def _entry_route_checks(sig, seconds_left):
     """Evaluate both sides from the same evidence; shared by engine and UI."""
-    required = ("rsi", "rsi3", "rsi5", "adx", "vwap_atr", "macd1", "macd3",
-                "vol_ratio", "mom3", "mom5", "target_atr", "price_ema9_atr")
+    required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
+                "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
     if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
         return {"valid":False, "sides":{}, "noise_ok":False}
-    r1,r3,r5,adx,vw,m1,m3,vol,mom,mom5,cushion,live_ema = (float(sig[k]) for k in required)
-    d3,d5 = sig.get("trend3"), sig.get("trend5")
+    r1,r3,adx,vw,m1,m3,vol,mom,cushion,live_ema = (float(sig[k]) for k in required)
+    d3 = sig.get("trend3")
     impulse = sig.get("impulse_internal") or {}
     noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
     sides = {}
+    ut_substitutes = {
+        "Tendencia de 3 minutos a favor": "structure",
+        "Fuerza de tendencia o RSI suficientes": "adx_or_rsi",
+        "MACD de 3 minutos a favor": "macd",
+        "Momentum de 3 minutos a favor": "momentum",
+    }
     for side,sign,other in (("UP",1,"DOWN"),("DOWN",-1,"UP")):
         up = sign == 1
         exhausted = bool(impulse.get("exhaust_up" if up else "exhaust_down"))
@@ -792,13 +761,13 @@ def _entry_route_checks(sig, seconds_left):
             ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
             ("Impulso actual sin agotamiento detectado", not exhausted),
         ]
-        early_five = d5 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
+        early_three = d3 != other or (reliable and strength>=.75 and mom*sign>.04 and vol>=.9)
         rsi_vwap = (r1>=52 and vw>=.05) if up else (r1<=48 and vw<=-.05)
         routes = [
             ("IMPULSO ACTUAL", current),
             ("TENDENCIA ALINEADA", [
-                ("Tendencias de 3 y 5 minutos a favor", d3==side and d5==side),
-                ("Fuerza de tendencia o RSI suficientes", adx>=20 or ((r3>=52 and r5>=50) if up else (r3<=48 and r5<=50))),
+                ("Tendencia de 3 minutos a favor", d3 == side),
+                ("Fuerza de tendencia o RSI suficientes", adx >= 20 or (r3 >= 52 if up else r3 <= 48)),
                 ("VWAP y momentum actual respaldan la tendencia", (vw>-.15 if up else vw<.15) and mom*sign>=.012),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
@@ -806,12 +775,12 @@ def _entry_route_checks(sig, seconds_left):
                 ("MACD de 3 minutos a favor", m3*sign>0),
                 ("RSI de 1 minuto y VWAP a favor", rsi_vwap),
                 ("Momentum de 3 minutos a favor", mom*sign>.015),
-                ("Contexto de 5 minutos respaldado o superado por fuerza actual", early_five),
+                ("Tendencia de 3 minutos compatible o superada por fuerza actual", early_three),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
             ("TEMPRANA ACELERADA", [
                 ("MACD y momentum a favor", m3*sign>0 and mom*sign>.015),
-                ("Contexto de 5 minutos no contrario", d5!=other),
+                ("Tendencia de 3 minutos compatible", d3 != other),
                 ("Impulso fuerte con volumen y ADX", reliable and strength>=.65 and adx>=20 and vol>=.8),
                 ("Sin agotamiento detectado", not exhausted),
             ]),
@@ -829,7 +798,7 @@ def _entry_route_checks(sig, seconds_left):
             ("Flujo agresor significativo a favor", flow_ok),
             ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
             ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
-            ("Contexto contrario corroborado por momentum", d5!=other or (mom5*sign>=.025 and abs(mom)>=.025)),
+            ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
         ]))
         target_ok = True
@@ -839,12 +808,20 @@ def _entry_route_checks(sig, seconds_left):
             tolerance = 1.8-1.4*weight
             if -sign*cushion>tolerance:
                 target_ok = (reliable and strength>=.75 and mom*sign>.04 and not exhausted
-                             and (all(ok for _,ok in current) or d3==side or d5==side))
+                             and (all(ok for _,ok in current) or d3 == side))
         sides[side] = []
         for name,checks in routes:
+            missing = [label for label, ok in checks if not ok]
+            ut_replaced = None
+            if (sig.get("ut_direction") == side and len(missing) == 1
+                    and missing[0] in ut_substitutes):
+                checks = [(f"UT a favor suple: {label}", True) if label == missing[0]
+                          else (label, ok) for label, ok in checks]
+                name += " + UT"
+                ut_replaced = ut_substitutes[missing[0]]
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
                             ("Distancia al target y tiempo respaldan la dirección",target_ok)]
-            sides[side].append({"name":name,"checks":checks,"met":sum(bool(ok) for _,ok in checks),
+            sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
 
@@ -970,6 +947,9 @@ def _level_decision_context(df, price, atr, seconds_left, target, mom3, rsi, rvo
             ctx["event"] += "_TARGET_UNREACHABLE"
     return ctx
 
+OPENING_TARGET_LEVEL_MIN_DISTANCE_USD = 20.0
+
+
 def _opening_level_gate(df, price, atr, rvol, target=None):
     """Opening protection based on the SAME previous 20 candles as the chart.
 
@@ -989,8 +969,16 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
         return result
     support, resistance = ctx["support"], ctx["resistance"]
     width = float(atr) * .65
-    near_support = abs(float(target)-support) <= width
-    near_resistance = abs(float(target)-resistance) <= width
+    support_distance = abs(float(target) - support)
+    resistance_distance = abs(float(target) - resistance)
+    near_support = support_distance <= width
+    near_resistance = resistance_distance <= width
+    target_width = max(width, OPENING_TARGET_LEVEL_MIN_DISTANCE_USD)
+    first_signal_blocked = {}
+    if resistance_distance <= target_width and not (ctx["break_up"] and price > resistance):
+        first_signal_blocked["UP"] = "Target cerca de la resistencia · esperando ruptura alcista"
+    if support_distance <= target_width and not (ctx["break_down"] and price < support):
+        first_signal_blocked["DOWN"] = "Target cerca del soporte · esperando ruptura bajista"
     blocked = []
     if near_resistance and not ctx["break_up"]:
         blocked.append("UP")
@@ -1003,12 +991,13 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
     if abs(float(price)-support) <= width and not ctx["break_down"]:
         blocked.append("DOWN")
     result.update(blocked=list(dict.fromkeys(blocked)),
+                  first_signal_blocked=first_signal_blocked,
                   reason="OPENING_LEVEL_CAUTION" if blocked else "NONE",
                   support=support, resistance=resistance,
                   break_up=ctx["break_up"], break_down=ctx["break_down"])
     return result
 
-def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
+def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None, market=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -1016,16 +1005,16 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         bull=(row["ema9"]>row["ema21"] and row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
         bear=(row["ema9"]<row["ema21"] and row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
         return "UP" if bull else "DOWN" if bear else "NEUTRAL"
-    d3,d5=direction(l3),direction(l5); aligned=d3 if d3==d5 and d3!="NEUTRAL" else "NEUTRAL"
+    d3,d5=direction(l3),direction(l5)
     atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
     distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
     target_atr=(distance/atr) if distance is not None else 0.0
     vwap=float(l1["vwap"]) if pd.notna(l1["vwap"]) else price; vwap_atr=(price-vwap)/atr
+    adx3 = float(l3["adx"]) if pd.notna(l3["adx"]) else 0.0
     adx5=float(l5["adx"]) if pd.notna(l5["adx"]) else 0.0; rsi1=float(l1["rsi"]); rsi3=float(l3["rsi"]); rsi5=float(l5["rsi"])
     rvol=float(l1["vol_ratio"]) if pd.notna(l1["vol_ratio"]) else 1.0
     mom3=float(l1["mom3"]) if pd.notna(l1["mom3"]) else 0.0; mom5=float(l1["mom5"]) if pd.notna(l1["mom5"]) else 0.0; mom15=float(l1["mom15"]) if pd.notna(l1["mom15"]) else 0.0
-    trend_strong=adx5>=20; near_noise=abs(vwap_atr)<0.18 and (distance is None or abs(target_atr)<0.22)
-    impulse = _internal_impulse_context(one, price, atr, mom3, mom5, mom15, rvol)
+    impulse = _internal_impulse_context(one, price, atr, mom3, mom15, rvol)
     # Evaluate all routes for both directions before choosing any candidate.
     flow_side = (whale or {}).get("flow_direction") if isinstance(whale,dict) else None
     flow_context = {"direction":flow_side, "valid":False}
@@ -1033,12 +1022,13 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         flow_context["valid"] = (flow_side in ("UP","DOWN") and
             float(whale.get("buy30") or 0)+float(whale.get("sell30") or 0)>=500_000 and
             float(whale.get("flow_strength") or 0)>=.20)
-    route_input = {"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"adx":adx5,"vwap_atr":vwap_atr,
+    ut_direction = _round_ut_direction(df, live_price, market)
+    route_input = {"ut_direction":ut_direction, "rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
-        "mom3":mom3,"mom5":mom5,"target_atr":target_atr,"distance":distance,
+        "mom3":mom3,"target_atr":target_atr,"distance":distance,
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
-        "trend3":d3,"trend5":d5,"impulse_internal":impulse,"flow_context_internal":flow_context}
+        "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
@@ -1073,52 +1063,410 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
-    quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
+    selected = (min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced")))
+                if candidate else None)
+    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
-    evidence=(1 if d3=="UP" else -1 if d3=="DOWN" else 0)+(1.5 if d5=="UP" else -1.5 if d5=="DOWN" else 0)+(0.75 if l3["macd_hist"]>0 else -0.75)+(0.75 if l5["plus_di"]>l5["minus_di"] else -0.75)+float(np.clip(target_atr,-2,2))
+    trend_evidence = 2.5 if d3 == "UP" else -2.5 if d3 == "DOWN" else 0
+    macd_evidence = .75 * np.sign(l3["macd_hist"])
+    di_spread = _plan_number(l3["plus_di"] - l3["minus_di"])
+    di_evidence = .75 * np.sign(di_spread or 0.0)
+    evidence = trend_evidence + macd_evidence + di_evidence + float(np.clip(target_atr, -2, 2))
     # Closing support adapts continuously; it is NOT a calibrated win probability.
     if seconds_left is not None and 0 < seconds_left <= 180 and distance is not None:
         weight = .35 + .35 * (180 - seconds_left) / 180
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
-    momentum="ALCISTA" if aligned=="UP" else "BAJISTA" if aligned=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
-def _execution_signal(df, target, seconds_left, live_price, source):
-    # App 84 structure/level brain, no UT Bot and no fixed opening-minute delay.
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price)
-    sig.update(price_source=source, data_valid=True, engine_revision="app84_structure_hybrid_v1")
+def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
+    """UT Bot Alerts by QuantNomad, using regular candles and Wilder's ATR."""
+    ranges = []
+    markers = []
+    previous_close = None
+    atr = None
+    stop = None
+    for candle in candles.itertuples(index=False):
+        close = float(candle.close)
+        high = float(candle.high)
+        low = float(candle.low)
+        true_range = high - low
+        if previous_close is not None:
+            true_range = max(true_range, abs(high - previous_close), abs(low - previous_close))
+        prior_close, previous_close = previous_close, close
+
+        if atr is None:
+            ranges.append(true_range)
+            if len(ranges) < atr_period:
+                continue
+            atr = sum(ranges) / atr_period
+        else:
+            atr += (true_range - atr) / atr_period
+        gap = sensitivity * atr
+        prior_stop = stop
+        reference = 0.0 if prior_stop is None else prior_stop
+        if close > reference and prior_close is not None and prior_close > reference:
+            stop = max(reference, close - gap)
+        elif close < reference and prior_close is not None and prior_close < reference:
+            stop = min(reference, close + gap)
+        else:
+            stop = close - gap if close > reference else close + gap
+
+        if prior_stop is None:
+            continue
+        if prior_close <= prior_stop and close > stop:
+            markers.append({"time": int(candle.time.timestamp()), "direction": "UP"})
+        elif prior_close >= prior_stop and close < stop:
+            markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
+    return markers
+
+def _direction_evidence(signal):
+    """Independent evidence families; price relative to target is NOT a trend vote."""
+    if not isinstance(signal, dict) or signal.get("data_valid") is False:
+        return {}
+    families = {}
+    ema = signal.get("ema")
+    if ema in ("BULL", "BEAR"):
+        families["trend"] = "UP" if ema == "BULL" else "DOWN"
+    trend = signal.get("trend3")
+    if trend in ("UP", "DOWN"):
+        families["structure"] = trend
+    rsi = _plan_number(signal.get("rsi"))
+    if rsi is not None and abs(rsi - 50) >= 3:
+        families["oscillator"] = "UP" if rsi > 50 else "DOWN"
+    momentum = _plan_number(signal.get("mom3"))
+    if momentum is not None and momentum != 0:
+        families["momentum"] = "UP" if momentum > 0 else "DOWN"
+    return families
+
+def _direction_consistent(candidate, signal, active=None):
+    """Single policy for entry and reversal, using nonduplicated families.
+
+    Reversal requires stronger consensus than first entry; a transient
+    oscillation cannot override a previously confirmed signal.
+    """
+    if candidate not in ("UP", "DOWN"):
+        return False
+    families = _direction_evidence(signal)
+    agree = sum(v == candidate for v in families.values())
+    oppose = len(families) - agree
+    ut_replaced = (signal or {}).get("ut_replaced")
+    if active in ("UP", "DOWN") and active != candidate:
+        return agree >= 3 and oppose == 0 and not ut_replaced
+    if agree >= 3 and agree > oppose:
+        return True
+    return (agree == 2 and oppose == 0
+            and (signal or {}).get("ut_direction") == candidate
+            and (not ut_replaced or ut_replaced in ("structure", "momentum") and ut_replaced not in families))
+
+def _retention_assessment(state, signal):
+    """Use the same evidence families as entry/reversal decisions."""
+    side = state.get("active_direction")
+    if side not in ("UP", "DOWN"):
+        return 0, 0
+    families = _direction_evidence(signal)
+    return (sum(v == side for v in families.values()),
+            sum(v != side for v in families.values()))
+
+def _review_active_retention(state, signal, seconds_left, now):
+    """Report weakening without silently withdrawing a confirmed direction.
+
+    Direction changes are handled by the same confirmation path as entries.
+    """
+    side = state.get("active_direction")
+    if side not in ("UP", "DOWN"):
+        _reset_withdrawal(state)
+        return
+    support, contrary = _retention_assessment(state, signal)
+    _reset_withdrawal(state)
+    if contrary > support and contrary >= 2:
+        state["retention_warning"] = side + " PERDIENDO FUERZA • REEVALUANDO RESPALDO"
+
+def _round_ut_direction(df, live_price, market):
+    market = market or {}
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    if not market.get("open_time") and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
+    now = pd.Timestamp.now(tz="UTC")
+    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
+        return None
+    bucket = now.floor("min")
+    frame = (df.loc[df["time"] <= bucket, ["time", "close", "high", "low"]]
+             .sort_values("time").drop_duplicates("time").reset_index(drop=True))
+    if frame.empty:
+        return None
+    idx = frame.index[-1]
+    if live_price is not None and frame.at[idx, "time"] == bucket:
+        frame.at[idx, "close"] = live_price
+        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
+        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
+    markers = _chart_ut_markers(frame)
+    if not markers:
+        return None
+    marker = markers[-1]
+    if marker["time"] >= opened.timestamp():
+        return marker["direction"]
+    return None
+
+WHALE_TRADE_MIN_USD = 10_000
+
+
+def get_coinbase_whale_flow(flow_state):
+    """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
+    response = requests.get(
+        "https://api.exchange.coinbase.com/products/BTC-USD/trades",
+        params={"limit": 100},
+        headers={"User-Agent": "MacalyAlphaBot/4.6.1"},
+        timeout=2,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Coinbase no devolvió operaciones recientes.")
+
+    now = pd.Timestamp.now(tz="UTC").timestamp()
+    tape = flow_state.setdefault("whale_flow_tape", [])
+    seen = flow_state.setdefault("whale_seen_ids", {})
+
+    for row in reversed(rows):
+        try:
+            trade_id = str(row.get("trade_id", ""))
+            if not trade_id or trade_id in seen:
+                continue
+            price = float(row.get("price", 0))
+            size = float(row.get("size", 0))
+            notional = price * size
+            maker_side = str(row.get("side", "")).lower()
+            aggressor = "COMPRA" if maker_side == "sell" else "VENTA" if maker_side == "buy" else ""
+            ts = pd.to_datetime(row.get("time"), utc=True, errors="coerce")
+            if pd.isna(ts):
+                continue
+            t = ts.timestamp()
+            if (not np.isfinite(price) or not np.isfinite(size) or not np.isfinite(notional)
+                    or price <= 0 or size <= 0 or not 0 <= now - t <= 75):
+                continue
+            if notional > 0 and aggressor:
+                tape.append({"id": trade_id, "t": t, "notional": notional, "size": size, "side": aggressor})
+                seen[trade_id] = t
+        except Exception:
+            continue
+
+    tape[:] = [x for x in tape if 0 <= now - x["t"] <= 75]
+    for k in [k for k, t in seen.items() if now - t > 90]:
+        seen.pop(k, None)
+
+    def window(seconds):
+        w = [x for x in tape if 0 <= now - x["t"] <= seconds]
+        buy = sum(x["notional"] for x in w if x["side"] == "COMPRA")
+        sell = sum(x["notional"] for x in w if x["side"] == "VENTA")
+        total = buy + sell
+        imbalance = abs(buy - sell) / total if total else 0.0
+        direction = "UP" if buy > sell else "DOWN" if sell > buy else None
+        return buy, sell, total, imbalance, direction
+
+    b10,s10,t10,i10,d10 = window(10)
+    b30,s30,t30,i30,d30 = window(30)
+    b60,s60,t60,i60,d60 = window(60)
+
+    # Alert only when flow is materially one-sided AND supported beyond a tiny 4s snapshot.
+    burst = t10 >= 750_000 and i10 >= 0.28
+    sustained = t30 >= 1_750_000 and i30 >= 0.18
+    same_side = d10 is not None and d10 == d30
+    qualifies = bool(same_side and (burst or sustained))
+
+    alert = flow_state.get("whale_flow_alert")
+    if qualifies:
+        same_event = alert and alert.get("direction") == d10 and now - alert["time"] <= 12
+        event_start = alert.get("event_start", now) if same_event else now
+        alert = {
+            "direction": d10, "time": now, "event_start": event_start,
+            "buy": b30, "sell": s30, "total": t30,
+            "imbalance": i30, "buy10": b10, "sell10": s10,
+        }
+        flow_state["whale_flow_alert"] = alert
+    elif alert and now - float(alert.get("time", 0)) > 12:
+        alert = None
+        flow_state["whale_flow_alert"] = None
+
+    def traded_price(min_age, max_age):
+        trades = [x for x in tape if min_age <= now - x["t"] < max_age and x.get("size", 0) > 0]
+        size = sum(x["size"] for x in trades)
+        return sum(x["notional"] for x in trades) / size if size else None
+
+    recent_price, previous_price = traded_price(0, 5), traded_price(5, 10)
+    move = recent_price - previous_price if recent_price is not None and previous_price is not None else None
+    # Usa el último precio ejecutado de cada segundo para medir avance frente a ruido.
+    recent_prices = {}
+    for trade in tape:
+        age = now - trade["t"]
+        size = trade.get("size", 0)
+        if 0 <= age < 10 and size > 0:
+            second = int(trade["t"])
+            if second not in recent_prices or trade["t"] > recent_prices[second][0]:
+                recent_prices[second] = (trade["t"], trade["notional"] / size)
+    price_path = [price for _, price in sorted(recent_prices.values())]
+
+    recent_large_buy = max(
+        (trade for trade in tape
+         if now - trade["t"] <= 10 and trade["side"] == "COMPRA"
+         and trade["notional"] >= WHALE_TRADE_MIN_USD),
+        key=lambda trade: (trade["t"], trade["id"]),
+        default=None,
+    )
+
+    return {
+        "trade_price_move": move,
+        "trade_price_path": price_path,
+        "detected": alert is not None, "alert": alert,
+        "recent_large_buy": recent_large_buy,
+        "live_buy": b10, "live_sell": s10, "live_total": t10,
+        "imbalance": i10, "buy30": b30, "sell30": s30,
+        "buy60": b60, "sell60": s60,
+        "flow_direction": d10 if same_side else None,
+        "flow_strength": max(i10, i30 if same_side else 0.0),
+    }
+
+def _execution_signal(df, target, seconds_left, live_price, source, *, market, whale=None):
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=whale, market=market)
+    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION,
+               price_observed_at=getattr(_PRICE_OBSERVATIONS, "values", {}).get(source))
     return sig
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    # No 60-second hold. Preserve fresh-price and structural confirmations.
-    market = market or {}
-    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    current = pd.Timestamp(now)
-    if current.tzinfo is None:
-        current = current.tz_localize("UTC")
-    if pd.isna(end) or current >= end or signal is None or signal.get("data_valid") is False:
-        state.update(active_direction=None, pending_direction=None, pending_count=0)
+    """One confirmation path for foreground and background. Neutral readings
+    cancel pending candidates, never erase a confirmed active direction.
+    """
+    # A candidate is not a confirmation when the available directional
+    # evidence contradicts it. Keep the active signal while reassessing.
+    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
+        candidate = None
+    level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
+    level_wait = level_gate.get("first_signal_blocked", {}).get(candidate)
+    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
+    # Opening-only veto. Once the round has a confirmed first direction,
+    # subsequent retention/reversal is governed by its separate checks.
+    if state.get("first_direction") not in ("UP", "DOWN"):
+        if level_wait:
+            state["opening_conflict"] = level_wait
+            candidate = None
+        elif candidate in level_gate.get("blocked", ["UP", "DOWN"]):
+            candidate = None
+
+    # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
+    closed = seconds_left is not None and seconds_left <= 0
+    close_time = (market or {}).get("close_time")
+    if close_time:
+        end = pd.to_datetime(close_time, utc=True, errors="coerce")
+        if pd.isna(end):
+            candidate = None
+        else:
+            actual_left = (end - pd.Timestamp(now)).total_seconds()
+            seconds_left = actual_left if seconds_left is None else min(seconds_left, actual_left)
+            closed = seconds_left <= 0
+    if closed:
+        _reset_withdrawal(state)
+        for key in ("pending_direction", "pending_since", "pending_last_at", "pending_price_source",
+                    "active_direction", "active_since"):
+            state[key] = None
+        state["pending_count"] = 0
         return
+    # La primera señal requiere una lectura actual de la ronda y un reloj válido.
+    if state.get("first_direction") is None and seconds_left is None:
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        state["pending_price_source"] = None
+        state["opening_conflict"] = "Esperando el reloj de la ronda"
+        return
+    if signal is not None and signal.get("data_valid") is False:
+        _reset_withdrawal(state)
+        # Una interrupción no demuestra neutralidad ni permite confirmar.
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        if seconds_left is not None and seconds_left <= 0:
+            state["active_direction"] = None
+            state["active_since"] = None
+        return
+    source = signal.get("price_source") if signal else None
+    if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
+        if state.get("pending_count", 0) and state.get("pending_price_source") != source:
+            # Tres lecturas deben pertenecer a una misma referencia de precio.
+            state["pending_direction"] = None
+            state["pending_count"] = 0
+            state["pending_since"] = None
+            state["pending_last_at"] = None
+        state["pending_price_source"] = source
     if candidate not in ("UP", "DOWN"):
-        state.update(pending_direction=None, pending_count=0)
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
+        _review_active_retention(state, signal, seconds_left, now)
         return
-    if (state.get("first_direction") is None and
-            candidate in ((signal.get("structure_internal") or {}).get("opening_level_gate") or {}).get("blocked", [])):
-        state.update(pending_direction=None, pending_count=0)
+
+    _review_active_retention(state, signal, seconds_left, now)
+    if candidate == state.get("active_direction"):
+        state["pending_direction"] = None
+        state["pending_count"] = 0
+        state["pending_since"] = None
+        state["pending_last_at"] = None
         return
-    # Require live price evidence; no fixed 60-second observation.
-    confirmed = _round_opening_crosscheck(state, candidate, signal, current, market)
-    if confirmed != candidate:
-        return
-    if state.get("active_direction") != candidate:
-        state.update(active_direction=candidate, active_since=current.isoformat())
+
+    if state.get("first_direction") in ("UP", "DOWN"):
+        last = state.get("pending_last_at")
+        if isinstance(last, str):
+            try:
+                last = datetime.fromisoformat(last)
+            except ValueError:
+                last = None
+        since = state.get("pending_since")
+        if isinstance(since, str):
+            try:
+                since = datetime.fromisoformat(since)
+            except ValueError:
+                since = None
+
+        if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
+                                  or (now - last).total_seconds() < 0)):
+            state["pending_direction"] = None
+            state["pending_count"] = 0
+            state["pending_since"] = None
+            state["pending_last_at"] = None
+            last = since = None
+        if state.get("pending_direction") != candidate:
+            state["pending_direction"] = candidate
+            state["pending_count"] = 1
+            state["pending_since"] = now.isoformat()
+            state["pending_last_at"] = now.isoformat()
+            return
+
+        if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
+            state["pending_count"] = int(state.get("pending_count", 0)) + 1
+            state["pending_last_at"] = now.isoformat()
+
+        elapsed = (now - since).total_seconds() if since else 0
+        if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
+                or elapsed < SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
+            return
+    state["active_direction"] = candidate
+    state["active_since"] = now.isoformat()
     if state.get("first_direction") is None:
-        state.update(first_direction=candidate, first_signal_time=current.isoformat(),
-                     first_signal_seconds=(end-current).total_seconds(),
-                     first_signal_price=get_yes_ask(market) if candidate == "UP" else get_no_ask(market))
+        state["first_direction"] = candidate
+        state["first_signal_time"] = now.isoformat()
+        state["first_signal_seconds"] = seconds_left
+        state["first_signal_price"] = (get_yes_ask(market) if candidate == "UP"
+                                       else get_no_ask(market))
+    state["pending_direction"] = None
+    state["pending_count"] = 0
+    state["pending_since"] = None
+    state["pending_last_at"] = None
 
 
 engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_market_entry_allowed', '_market_window_evidence', '_pause_market_signal', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_structure_context', '_level_decision_context', '_opening_level_gate', '_strong_market_context', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
@@ -1216,6 +1564,7 @@ class MarketData:
     def __init__(self):
         self.candles = None
         self.candle_at = 0
+        self.whale_flow_state = {}
         self.market = None
         self.retry_at = 0
 
@@ -1278,8 +1627,14 @@ class MarketData:
         if not -5 <= age <= 120:
             raise ValueError('Velas atrasadas: esperando actualización.')
         remaining = engine.get_seconds_remaining(market)
-        sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source)
-        return sig
+        try:
+            whale = get_coinbase_whale_flow(self.whale_flow_state)
+        except (OSError, ValueError):
+            whale = None
+        return engine._execution_signal(
+            self.candles, engine.get_target_from_market(market), remaining, price, source,
+            market=market, whale=whale,
+        )
 
     def book(self, ticker):
         data = self.get('/markets/'+quote(ticker,safe='')+'/orderbook',{'depth':0})
