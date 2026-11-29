@@ -2484,7 +2484,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </section>
 <section id="conexion" class="page hidden">
 <article class="panel">
-<h2>Conexión Kalshi</h2>
+<h2>Conexión Kalshi <span>App 134 · revisión 4</span></h2>
 <div class="body">
 <p class="muted">Conectar verifica la cuenta y deja las entradas pausadas; INICIAR activa las operaciones.</p>
 <div class="field">
@@ -2553,7 +2553,16 @@ form.onsubmit=e=>{
   if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
   action('settings',cfg);
 };
-$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}action('connect_real',{environment:'live',accept_real:true,key_id,pem})};
+$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
+try {
+  const saved=localStorage.getItem(kalshiBrowserKey);
+  browser_token=/^[0-9a-f]{64}$/.test(saved||'')?saved:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+  localStorage.setItem(kalshiBrowserKey,browser_token);
+} catch {
+  browser_token=undefined;
+  browserNotice='Este navegador bloqueó guardar la conexión.';
+}
+action('connect_real',{environment:'live',accept_real:true,key_id,pem,browser_token})};
 $('#exportCSV').onclick=()=>action('export');
 function setText(el,value){
   const text=String(value??'');
@@ -2793,7 +2802,7 @@ martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
 setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.mom5==null?'—':s.metrics.mom5.toFixed(3)+'% · 5 min');setText($('#volumeValue'),s.metrics?.vol_ratio==null?'—':s.metrics.vol_ratio.toFixed(2)+'×');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
-endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
+endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
 function tick(){
   const now=Date.now();
   drawRoundPrice(current,now);
@@ -2809,17 +2818,27 @@ function tick(){
 }
 const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
 let restoreAttempted=false;
+let browserNotice='';
+function setBrowserNotice(message){
+  browserNotice=message;
+  setText($('#connectionNotice'),message);
+}
 function restoreKalshiConnection(snapshot){
   if(restoreAttempted||!snapshot||snapshot.execution_mode==='live'||pending)return;
   restoreAttempted=true;
   try {
     const token=localStorage.getItem(kalshiBrowserKey);
     if(token)action('restore_connection',{token});
-  } catch {}
+    else setBrowserNotice('Este navegador todavía no tiene una conexión guardada.');
+  } catch {
+    setBrowserNotice('Este navegador bloqueó recuperar la conexión.');
+  }
 }
 window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
   $('#privateKey').value='';
-  try { if(reply.browser_token)localStorage.setItem(kalshiBrowserKey,reply.browser_token); } catch {}
+  if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
+}if(reply?.kind==='restore_connection'){
+  setBrowserNotice(reply.message);
 }if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
 window.addEventListener('resize',height);new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();
 
@@ -2833,7 +2852,7 @@ class Controller:
         self.seen={}
         self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
     def restore_browser_connection(self, token):
-        if not isinstance(token,str) or len(token)!=43 or not token.isascii():
+        if not isinstance(token,str) or len(token) not in (43,64) or not token.isascii():
             raise ValueError('Conecta Kalshi de nuevo.')
         digest=hashlib.sha256(token.encode()).hexdigest()
         root=self.connection_root
@@ -2876,10 +2895,12 @@ class Controller:
             elif action=='connect_real':
                 self.auto_disabled=False
                 self.connection=_connect_kalshi(self,payload)
-                token=secrets.token_urlsafe(32)
-                with self.connection_root.lock:
-                    self.bot.browser_token_hash=hashlib.sha256(token.encode()).hexdigest()
-                reply.update(message=self.connection['message'], browser_token=token)
+                token=payload.get('browser_token')
+                valid_token=isinstance(token,str) and len(token)==64 and all(c in '0123456789abcdef' for c in token)
+                if valid_token:
+                    with self.connection_root.lock:
+                        self.bot.browser_token_hash=hashlib.sha256(token.encode()).hexdigest()
+                reply.update(message=self.connection['message'], browser_connection_saved=valid_token)
             elif action=='restore_connection':
                 if not isinstance(self.bot,ConnectedBot):
                     self.restore_browser_connection(payload.get('token'))
