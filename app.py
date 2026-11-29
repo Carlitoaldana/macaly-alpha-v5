@@ -967,7 +967,7 @@ section.main .block-container > * {
     transparent 79px);
   opacity:.85;
 }
-.rcard > *, .presignal > *, .probs > *, .finalclose > *, .finalcard > *, .finalanalysis > *, .probbox > *, .ra93-panel > *, .chartbox > *, .history-stat > *, .sq-box > *, .panel > *, .card > *, .metric > *, .motionrow > div > *, .finalgrid > div > *, .metrics > div > *, .cards > div > *, .rgrid > div > *, .history-stats > div > *, .sq-item > * {
+.rcard > *, .presignal > :not(.presignal-whale), .probs > *, .finalclose > *, .finalcard > *, .finalanalysis > *, .probbox > *, .ra93-panel > *, .chartbox > *, .history-stat > *, .sq-box > *, .panel > *, .card > *, .metric > *, .motionrow > div > *, .finalgrid > div > *, .metrics > div > *, .cards > div > *, .rgrid > div > *, .history-stats > div > *, .sq-item > * {
   position:relative;
   z-index:1;
 }
@@ -4420,18 +4420,18 @@ def signal_requirement_view(sig, seconds_left):
     return _entry_route_checks(sig, seconds_left)
 
 
-def _signal_wait_message(sig, round_signal, seconds_left):
+def _signal_wait_title(sig, round_signal, seconds_left):
     state = round_signal.get("round_state") or {}
     status = round_signal.get("signal") or "Esperando datos del mercado"
     if seconds_left is not None and seconds_left <= 0:
-        return "Ronda terminada", []
+        return "Ronda terminada"
     if sig.get("data_valid") is False or not state or seconds_left is None:
-        return status, []
+        return status
     if status == "Esperando lecturas en vivo de esta ronda":
-        return status, []
+        return status
     view = sig.get("signal_routes") or {}
     if not view.get("valid"):
-        return "Esperando datos para calcular los indicadores", []
+        return "Esperando datos para calcular los indicadores"
 
     routes_by_side = view["sides"]
     best = {
@@ -4445,41 +4445,11 @@ def _signal_wait_message(sig, round_signal, seconds_left):
         default=None,
     )
     if side is None:
-        return status, []
+        return status
     route = next((item for item in routes_by_side[side] if item["name"] == sig.get("quality")
                   and item["complete"]), best[side]) if candidate == side else best[side]
-    details = [f"Falta: {label}" for label, ok in route["checks"] if not ok]
-    details.extend(label for label, ok in route["checks"] if ok and label.startswith("UT cubre "))
-    ut_side = sig.get("ut_direction")
-    if not route.get("ut_replaced"):
-        details.append(f"UT de la ronda: {ut_side}" if ut_side else "UT: sin flecha en esta ronda")
-
-    structure = sig.get("structure_internal") or {}
-    opening = structure.get("opening_level_gate") or {}
-    levels = structure.get("level_decision") or {}
-    if status.startswith("Target cerca"):
-        details.insert(0, status)
-    elif side in opening.get("blocked", ()):
-        if opening.get("reason") == "LEVEL_DATA_INSUFFICIENT":
-            details.insert(0, "Faltan datos de soporte, resistencia o target")
-        else:
-            details.insert(0, "Falta ruptura de resistencia" if side == "UP" else "Falta ruptura de soporte")
-    elif levels.get("veto") == side or (structure.get(side.lower() + "_blocked") and levels.get("breakout") != side):
-        details.insert(0, "Resistencia limita UP" if side == "UP" else "Soporte limita DOWN")
-    elif sig.get("quality") == "EVIDENCIA CONTRADICTORIA":
-        details.insert(0, "UP y DOWN tienen evidencia al mismo tiempo")
-    elif sig.get("quality") == "NO TRADE · FILTRO IA":
-        details.insert(0, sig.get("ai_gate_reason") or "Filtro IA bloquea la señal")
-    elif candidate == side and not _direction_consistent(side, sig, state.get("active_direction")):
-        family_labels = {"trend": "EMA", "structure": "tendencia 3m", "oscillator": "RSI", "momentum": "momentum"}
-        evidence = _direction_evidence(sig)
-        missing = [label for family, label in family_labels.items() if evidence.get(family) != side]
-        details.insert(0, "Falta consenso: " + ", ".join(missing))
-    elif status.startswith("CONFIRMANDO"):
-        details.insert(0, "Esperando la siguiente lectura de confirmación")
-
     heading = f"Evaluando {side}" if candidate == side else f"Ruta más cercana: {side}"
-    return heading + " · " + route["name"], details
+    return heading + " · " + route["name"]
 
 
 def render_signal_requirements(sig, round_signal, market, seconds_left, now=None):
@@ -4871,24 +4841,15 @@ def live_dashboard():
 
 '''
 
-    wait_html = ""
     ut_confirmation_note = (state or {}).get("first_signal_ut_note") if (state or {}).get("first_direction") == active else None
+
+    wait_html = ""
     if active not in ("UP", "DOWN"):
-        wait_title, wait_details = _signal_wait_message(sig, round_signal, seconds_left)
+        wait_title = _signal_wait_title(sig, round_signal, seconds_left)
         wait_html = '<div class="rconf">' + html.escape(wait_title) + '</div>'
-        if wait_details:
-            wait_html += '<ul class="rwait-details">' + ''.join(
-                '<li>' + html.escape(line) + '</li>' for line in wait_details
-            ) + '</ul>'
 
     panel_html = f"""
 <style>
-.refapp .rwait-details {{
-  width:max-content;max-width:94%;box-sizing:border-box;margin:7px auto 4px;padding:8px 12px;
-  list-style:none;text-align:left;font-size:12px;line-height:1.42;color:#d7e4ed;
-  border:1px solid #294458;border-radius:12px;background:#0a1825;
-}}
-.refapp .rwait-details li + li {{margin-top:3px;}}
 /* app 31: conserve el encabezado dibujado en el fondo; solo un logo y titulo. */
 .refapp .rhead.jc-bg-header {{
   display:block!important;visibility:visible!important;position:relative!important;
