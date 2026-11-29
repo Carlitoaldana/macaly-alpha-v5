@@ -2494,7 +2494,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <label>Clave privada</label>
 <textarea id="privateKey" class="wide" style="max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
 </div>
-<p class="muted">Para reconectar tras reinicios, configura ALPHA_PASSWORD, KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor. Las claves pegadas solo aquí duran hasta el reinicio. Al volver a la página se recupera la cuenta conectada en este servidor.</p>
+<p class="muted">Para reconectar tras reinicios, configura ALPHA_PASSWORD, KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor. Las claves pegadas solo aquí duran hasta el reinicio. Con ALPHA_PASSWORD, vuelve a iniciar sesión para recuperar la cuenta conectada mientras el servidor siga encendido.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
 </div>
 </article>
@@ -2911,9 +2911,22 @@ def _saved_kalshi_credentials(secrets_source=None):
 def _auto_connect_saved(controller,credentials):
     if getattr(controller,'auto_disabled',False) or isinstance(controller.bot,ConnectedBot):return
     key_id,pem=credentials
-    if not key_id and not pem:return
     root=controller.connection_root
     with root.lock:
+        if not key_id and not pem:
+            live_accounts = [bot for bot in getattr(root, 'connected_accounts', {}).values()
+                             if not bot.stop_event.is_set()]
+            if len(live_accounts) == 1:
+                controller.bot = live_accounts[0]
+                controller.connection = {
+                    'message': 'Cuenta REAL recuperada al volver a Streamlit.',
+                    'environment': 'live',
+                }
+            elif len(live_accounts) > 1:
+                controller.connection = {
+                    'message': 'Hay varias cuentas activas en el servidor. Selecciona una al conectar.',
+                }
+            return
         if time.monotonic()<getattr(root,'saved_retry_at',0):return
         if not key_id or not pem:
             controller.connection={'message':'Completa KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor.'}
