@@ -1197,19 +1197,24 @@ def valid_settings(raw):
     return out
 
 def round_price_chart(market, signal, previous):
-    """Keep the timestamped Kalshi price series isolated from the trading signal."""
+    """Build a display series from one validated price source at a time."""
     ticker = market.get('ticker')
     close = pd.to_datetime(market.get('close_time'), utc=True, errors='coerce')
     if not ticker or pd.isna(close):
         return None
-    start = close.timestamp() - 900
     end = close.timestamp()
-    points = dict(previous['points']) if previous and previous['ticker'] == ticker else {}
-    if signal.get('price_source') == 'KALSHI LIVE':
-        for observed_at, price in getattr(_PRICE_OBSERVATIONS, 'chart_points', ()):
-            if start <= observed_at < end:
-                points[observed_at] = price
-    return {'ticker':ticker, 'start':start, 'end':end, 'points':sorted(points.items())}
+    start = end - 900
+    source = signal.get('price_source')
+    same_series = previous and previous['ticker'] == ticker and previous.get('source') == source
+    points = dict(previous['points']) if same_series else {}
+    if source == 'KALSHI LIVE':
+        points.update((t, p) for t, p in getattr(_PRICE_OBSERVATIONS, 'chart_points', ())
+                      if start <= t < end)
+    elif source == 'COINBASE':
+        observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
+        if observed is not None and start <= observed < end and signal.get('price') is not None:
+            points[observed] = signal['price']
+    return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
 class MarketData:
@@ -2297,7 +2302,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="body">
 <div class="chart-quotes">
 <div><small>Target Kalshi</small><strong id="chartTarget">—</strong></div>
-<div><small>BTC actual · Kalshi</small><strong id="chartPrice">—</strong><span id="chartDistance"></span></div>
+<div><small id="chartPriceSource">BTC actual</small><strong id="chartPrice">—</strong><span id="chartDistance"></span></div>
 <div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
 </div>
 <canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Kalshi"></canvas>
@@ -2627,7 +2632,9 @@ function drawRoundPrice(state,now=Date.now()){
   const key=JSON.stringify([canvas.clientWidth,canvas.clientHeight,window.devicePixelRatio,series,state?.target,!!fresh,nearClose]);
   if(key===chartKey)return;
   chartKey=key;
-  setText($('#chartStatus'),fresh?'Kalshi en vivo':latest?'Último dato de Kalshi':'Esperando precios de Kalshi');
+  const source=series?.source==='COINBASE'?'Coinbase':'Kalshi';
+  setText($('#chartStatus'),fresh?source+' en vivo':latest?'Último dato de '+source:'Esperando precio BTC');
+  setText($('#chartPriceSource'),latest?'BTC actual · '+source:'BTC actual');
   setText($('#chartTarget'),money(state?.target));
   setText($('#chartPrice'),money(latest?.[1]));
   const target=state?.target;
@@ -2637,7 +2644,8 @@ function drawRoundPrice(state,now=Date.now()){
   if(chartFrame){cancelAnimationFrame(chartFrame);chartFrame=0;}
   if(!latest){chartModel=null;paintRoundPrice(state,false,null);return;}
   const began=performance.now();
-  const previousModel=chartModel?.state.price_chart.ticker===series.ticker?chartModel:null;
+  const priorSeries=chartModel?.state.price_chart;
+  const previousModel=priorSeries?.ticker===series.ticker&&priorSeries?.source===series.source?chartModel:null;
   const previous=previousModel?chartFrameAt(previousModel,began):null;
   const to=chartBounds(series,latest);
   const fromTime=previous?Math.max(points[0][0],previous.position):latest[0];
