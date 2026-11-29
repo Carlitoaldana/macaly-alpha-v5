@@ -4938,7 +4938,8 @@ def live_dashboard():
     panel_data = json.dumps(panel_html, ensure_ascii=False).replace("<", "\\u003c")
     whale_data = json.dumps(whale_event).replace("<", "\\u003c")
     st.html(
-        "<script>window.__alphaUpdatePanel(" + panel_data + "," + whale_data + ");</script>",
+        "<script>window.__alphaPanelReading={html:" + panel_data + ",event:" + whale_data +
+        ",receivedAt:performance.now()};window.__alphaRenderPanel?.();</script>",
         unsafe_allow_javascript=True,
     )
 
@@ -5412,8 +5413,12 @@ _ALPHA_STABLE_PANEL = r"""
 <div id="alpha-stable-panel"></div>
 <script>
 (function () {
-  if (window.__alphaUpdatePanel) return;
-  const root = document.getElementById('alpha-stable-panel');
+  if (window.__alphaRenderPanel) {
+    window.__alphaRenderPanel();
+    return;
+  }
+  const getPanelRoot = () => document.getElementById('alpha-stable-panel');
+  let renderedRoot, renderedReading;
   function reconcile(current, fresh) {
     if (current.nodeType !== fresh.nodeType ||
         (current.nodeType === 1 && current.tagName !== fresh.tagName)) {
@@ -5443,7 +5448,7 @@ _ALPHA_STABLE_PANEL = r"""
     const frame = document.querySelector('#alpha-chart-stable-host iframe');
     const label = frame?.contentDocument?.getElementById('signal');
     if (!label) return;
-    const side = root.querySelector('.rhero')?.dataset.officialSignal;
+    const side = getPanelRoot()?.querySelector('.rhero')?.dataset.officialSignal;
     const text = side === 'UP' ? '▲ UP' : side === 'DOWN' ? '▼ DOWN' : 'ESPERANDO';
     if (label.textContent !== text) {
       label.textContent = text;
@@ -5453,7 +5458,7 @@ _ALPHA_STABLE_PANEL = r"""
   window.__alphaSyncOfficialSignal = syncOfficialSignal;
   const seenWhaleEvents = new Set();
   let swimmingWhale;
-  function showWhale(event) {
+  function showWhale(root, event) {
     if (!event || seenWhaleEvents.has(event) || swimmingWhale?.isConnected) return;
     const presignal = root.querySelector('.presignal');
     if (!presignal) return;
@@ -5530,9 +5535,12 @@ _ALPHA_STABLE_PANEL = r"""
     };
     orbitPresignal(started);
   }
-  window.__alphaUpdatePanel = function(html, whaleEvent) {
+  window.__alphaRenderPanel = function() {
+    const root = getPanelRoot();
+    const reading = window.__alphaPanelReading;
+    if (!root || !reading || (root === renderedRoot && reading === renderedReading)) return;
     const template = document.createElement('template');
-    template.innerHTML = html;
+    template.innerHTML = reading.html;
     const incoming = template.content;
     let i = 0;
     while (i < incoming.childNodes.length) {
@@ -5542,9 +5550,14 @@ _ALPHA_STABLE_PANEL = r"""
     }
     while (root.childNodes.length > incoming.childNodes.length)
       root.lastChild.remove();
+    renderedRoot = root;
+    renderedReading = reading;
     syncOfficialSignal();
-    showWhale(whaleEvent);
+    if (performance.now() - reading.receivedAt < 3000) {
+      showWhale(root, reading.event);
+    }
   };
+  window.__alphaRenderPanel();
 })();
 </script>
 """
