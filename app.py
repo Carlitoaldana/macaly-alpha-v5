@@ -2017,10 +2017,14 @@ def _connect_kalshi(controller,payload):
                     if linked.thread is None or not linked.thread.is_alive():linked.db.close()
                 process_lock.close()
                 raise
-        elif linked.running:raise ValueError('Esta cuenta ya está operando. Paúsala antes de reconectar.')
-        else:linked.account=client;linked.feed.account=client
+        elif not linked.running:
+            with linked.lock:
+                if not linked.running:
+                    linked.account=client
+                    linked.feed.account=client
         controller.bot=linked
-    return {'message':'Cuenta REAL'+f' conectada · saldo ${cash:.2f}. Entradas pausadas; pulsa INICIAR cuando quieras operar.',
+    status='Entradas activas.' if linked.running else 'Entradas pausadas. Pulsa INICIAR cuando quieras operar.'
+    return {'message':f'Cuenta REAL conectada · saldo ${cash:.2f}. {status}',
             'verified_at':stamp(),'environment':env,'balance':cash}
 
 
@@ -2494,7 +2498,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <label>Clave privada</label>
 <textarea id="privateKey" class="wide" style="max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
 </div>
-<p class="muted">Para reconectar tras reinicios, configura ALPHA_PASSWORD, KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor. Las claves pegadas solo aquí duran hasta el reinicio. Con ALPHA_PASSWORD, vuelve a iniciar sesión para recuperar la cuenta conectada mientras el servidor siga encendido.</p>
+<p class="muted">Para reconectar tras reinicios, configura ALPHA_PASSWORD, KALSHI_API_KEY_ID y KALSHI_PRIVATE_KEY en los secretos del servidor. Si conectas aquí, este navegador puede recuperar la cuenta mientras el servidor siga encendido.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
 </div>
 </article>
@@ -2803,7 +2807,20 @@ function tick(){
     $('#radar').classList.add('paused');
   }
 }
-window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply&&reply.ok&&reply.kind==='connect_real'){$('#privateKey').value=''}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}});
+const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
+let restoreAttempted=false;
+function restoreKalshiConnection(snapshot){
+  if(restoreAttempted||!snapshot||snapshot.execution_mode==='live'||pending)return;
+  restoreAttempted=true;
+  try {
+    const token=localStorage.getItem(kalshiBrowserKey);
+    if(token)action('restore_connection',{token});
+  } catch {}
+}
+window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
+  $('#privateKey').value='';
+  try { if(reply.browser_token)localStorage.setItem(kalshiBrowserKey,reply.browser_token); } catch {}
+}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
 window.addEventListener('resize',height);new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();
 
 </script></body></html>
@@ -2815,6 +2832,21 @@ class Controller:
         self.connection_root=bot
         self.seen={}
         self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
+    def restore_browser_connection(self, token):
+        if not isinstance(token,str) or len(token)!=43 or not token.isascii():
+            raise ValueError('Conecta Kalshi de nuevo.')
+        digest=hashlib.sha256(token.encode()).hexdigest()
+        root=self.connection_root
+        with root.lock:
+            for linked in getattr(root,'connected_accounts',{}).values():
+                stored=getattr(linked,'browser_token_hash','')
+                if not linked.stop_event.is_set() and hmac.compare_digest(stored,digest):
+                    self.bot=linked
+                    self.connection={'message':'Cuenta REAL recuperada en este navegador.',
+                                     'environment':'live'}
+                    return
+        raise ValueError('Conecta Kalshi de nuevo. La conexión anterior ya no está disponible.')
+
     def handle(self,event):
         if not isinstance(event,dict) or event.get('action')=='ack':
             return None
@@ -2844,7 +2876,14 @@ class Controller:
             elif action=='connect_real':
                 self.auto_disabled=False
                 self.connection=_connect_kalshi(self,payload)
-                reply['message']=self.connection['message']
+                token=secrets.token_urlsafe(32)
+                with self.connection_root.lock:
+                    self.bot.browser_token_hash=hashlib.sha256(token.encode()).hexdigest()
+                reply.update(message=self.connection['message'], browser_token=token)
+            elif action=='restore_connection':
+                if not isinstance(self.bot,ConnectedBot):
+                    self.restore_browser_connection(payload.get('token'))
+                reply['message']='Cuenta REAL recuperada.'
             elif action=='sync_account':
                 if not isinstance(self.bot,ConnectedBot):raise ValueError('Primero conecta una cuenta de Kalshi.')
                 with self.bot.lock:
