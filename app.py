@@ -1386,6 +1386,7 @@ class Bot:
         self.put('settings',self.settings)
         self.db.commit()
         self.running = False
+        self.pause_reason = "El bot se inició con las entradas pausadas."
         self.close_requested = False
         self.snapshot = {'status':'INICIANDO','message':'Esperando la primera lectura verificada.', 'mode':'REAL', 'signal':None}
         self.thread = None
@@ -1433,11 +1434,14 @@ class Bot:
         with self.lock:
             if name=='start':
                 self.running=True
+                self.pause_reason=None
                 self.close_requested=False
             elif name=='pause':
                 self.running=False
+                self.pause_reason='Pausa solicitada desde el panel.'
             elif name=='close':
                 self.running=False
+                self.pause_reason='Se solicitó cerrar todo.'
                 self.close_requested=True
             else:
                 raise ValueError('Comando desconocido.')
@@ -1643,7 +1647,7 @@ class Bot:
     def view(self):
         with self.lock:
             result=dict(self.snapshot)
-            result.update(running=self.running,close_requested=self.close_requested,settings=self.settings.copy(),
+            result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
                           events=[dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 60')])
@@ -1776,8 +1780,12 @@ class ConnectedBot(Bot):
         rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
         actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
         if abs(actual-expected)>1e-6:
+            reason = f'Posición distinta en {ticker}. Kalshi: {actual:g} contratos. Bot: {expected:g} contratos.'
+            if self.running or self.pause_reason != reason:
+                self.event('PAUSA DE ENTRADAS', reason)
             self.running=False
-            raise ValueError('La posición de Kalshi difiere de la del bot. Entradas pausadas; revisa operaciones manuales en este mercado.')
+            self.pause_reason=reason
+            raise ValueError(reason)
         resting=self.account.pages('/portfolio/orders','orders',{'ticker':ticker,'status':'resting'})
         if resting:raise ValueError('Hay órdenes abiertas en ese mercado; no se mezclan con las órdenes de JC.')
     def _intent(self,action,side,ticker,count,limit,plan):
@@ -1887,6 +1895,8 @@ class ConnectedBot(Bot):
             if level >= self.settings['martingale_levels']:
                 self.reset_martingale()
                 self.running=False
+                self.pause_reason='Pérdida en el último nivel de la martingala.'
+                self.event('PAUSA DE ENTRADAS', self.pause_reason)
             else:
                 self.put('martingale_level',level+1)
 
@@ -2756,7 +2766,11 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-setText($('#status'),s.status);setText($('#sideStatus'),s.running?'ACTIVO':'PAUSADO');$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?' · DATOS ACTIVOS':' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');setText($('#liveMessage'),(s.mode||'REAL')+' · '+s.message);const linked=s.execution_mode==='live';$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+const entryStatus=s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?' · DATOS ACTIVOS':' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
+const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
+const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
+setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');setText($('.mini-radar strong'),progress.toFixed(0)+'%');
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}net+=(value-p.entry*p.quantity)/100-p.entry_fee-s.settings.fee_cents_per_contract*p.quantity/100}
