@@ -1763,6 +1763,38 @@ def get_btc_data():
     return _fetch_current_btc_candles()
 
 
+SUBMINUTE_CHART_SECONDS = {"15s": 15, "30s": 30}
+
+
+def _record_chart_trade(candles, seconds, timestamp, trade_id, price, size):
+    bucket = int(timestamp) // seconds * seconds
+    order = (timestamp, int(trade_id))
+    bar = candles.setdefault(bucket, {
+        "open": price, "high": price, "low": price, "close": price,
+        "volume": 0.0, "first": order, "last": order,
+    })
+    if order < bar["first"]:
+        bar["open"], bar["first"] = price, order
+    if order > bar["last"]:
+        bar["close"], bar["last"] = price, order
+    bar["high"] = max(bar["high"], price)
+    bar["low"] = min(bar["low"], price)
+    bar["volume"] += size
+
+
+def _observed_chart_frame(candles, seconds, now):
+    # Each bar contains only executions observed by the existing Coinbase poll.
+    cutoff = int(now.timestamp()) // seconds * seconds - 179 * seconds
+    frame = pd.DataFrame(
+        [(pd.to_datetime(bucket, unit="s", utc=True), bar["open"], bar["high"],
+          bar["low"], bar["close"], bar["volume"])
+         for bucket, bar in sorted(candles.items()) if bucket >= cutoff],
+        columns=["time", "open", "high", "low", "close", "volume"],
+    )
+    frame["time"] = pd.to_datetime(frame["time"], utc=True)
+    return frame.astype(dict.fromkeys(("open", "high", "low", "close", "volume"), float))
+
+
 def get_coinbase_whale_flow(flow_state=None):
     """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
     response = requests.get(
@@ -1777,7 +1809,10 @@ def get_coinbase_whale_flow(flow_state=None):
         raise ValueError("Coinbase no devolvió operaciones recientes.")
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
-    flow_state = st.session_state if flow_state is None else flow_state
+    chart_candles = None
+    if flow_state is None:
+        flow_state = st.session_state
+        chart_candles = flow_state.setdefault("coinbase_subminute_chart", {})
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
 
@@ -1801,9 +1836,18 @@ def get_coinbase_whale_flow(flow_state=None):
             if notional > 0 and aggressor:
                 tape.append({"id": trade_id, "t": t, "notional": notional, "size": size, "side": aggressor})
                 seen[trade_id] = t
+                if chart_candles is not None and trade_id.isdecimal():
+                    for seconds in SUBMINUTE_CHART_SECONDS.values():
+                        _record_chart_trade(chart_candles.setdefault(seconds, {}), seconds, t, trade_id, price, size)
         except Exception:
             continue
 
+    if chart_candles is not None:
+        for seconds, candles in chart_candles.items():
+            cutoff = int(now) // seconds * seconds - 179 * seconds
+            for bucket in tuple(candles):
+                if bucket < cutoff:
+                    del candles[bucket]
     tape[:] = [x for x in tape if 0 <= now - x["t"] <= 75]
     for k in [k for k, t in seen.items() if now - t > 90]:
         seen.pop(k, None)
@@ -3773,7 +3817,7 @@ import html as _nh
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _neon_chart_history(timeframe):
-    granularity = {"15m": 900, "1h": 3600, "4h": 3600, "1D": 86400}[timeframe]
+    granularity = {"15m": 900, "1h": 3600}[timeframe]
     response = requests.get(
         "https://api.exchange.coinbase.com/products/BTC-USD/candles",
         params={"granularity": granularity}, timeout=8,
@@ -3831,18 +3875,23 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
 
 
 def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=None, round_df=None):
-    intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1D": 1440}
-    minutes = intervals[timeframe]
-    frame = df.copy().sort_values("time").drop_duplicates("time")
-    frame["time"] = pd.to_datetime(frame["time"], utc=True)
-    if timeframe in ("3m", "5m", "4h"):
+    intervals = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "1h": 60}
+    now = pd.Timestamp.now(tz="UTC")
+    subminute_seconds = SUBMINUTE_CHART_SECONDS.get(timeframe)
+    if subminute_seconds:
+        trades = st.session_state.get("coinbase_subminute_chart", {}).get(subminute_seconds, {})
+        frame = _observed_chart_frame(trades, subminute_seconds, now)
+    else:
+        frame = df.copy().sort_values("time").drop_duplicates("time")
+        frame["time"] = pd.to_datetime(frame["time"], utc=True)
+    if timeframe in ("3m", "5m"):
+        minutes = intervals[timeframe]
         frame = frame.set_index("time").resample(f"{minutes}min").agg(
             {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
         ).dropna().reset_index()
-    now = pd.Timestamp.now(tz="UTC")
-    bucket = now.floor(f"{minutes}min")
     price = float(live_price) if live_price is not None else None
-    if price is not None and len(frame) and frame.iloc[-1]["time"] == bucket:
+    if (not subminute_seconds and price is not None and len(frame)
+            and frame.iloc[-1]["time"] == now.floor(f"{intervals[timeframe]}min")):
         idx = frame.index[-1]
         frame.loc[idx, "close"] = price
         frame.loc[idx, "high"] = max(float(frame.loc[idx, "high"]), price)
@@ -3890,7 +3939,7 @@ def _neon_payload(df, live_price, target, active, timeframe, sig, whale, market=
     if rows:
         reversal_markers = [mark for mark in reversal_markers if mark["time"] >= rows[0]["t"]]
     return {"rows": rows, "reversal_markers": reversal_markers,
-            "candle_source": df.attrs.get("candle_source", "COINBASE"), "timeframe": timeframe, "price": price or latest,
+            "candle_source": "COINBASE" if subminute_seconds else df.attrs.get("candle_source", "COINBASE"), "timeframe": timeframe, "price": price or latest,
             "target": float(target) if target is not None else None,
             "signal": active if active in ("UP", "DOWN") else "ESPERANDO",
             "up": float(sig.get("up_probability", 50)),
@@ -4004,7 +4053,7 @@ let toggles=Object.assign({ema9:true,ema21:true,vwap:true,volume:true,rsi:true,}
 function persist(){try{localStorage.setItem('btc-neon-panel-v1',JSON.stringify({toggles,visible,offset,pricePan,whale:$('whale').open,momentum:$('momentum').open}))}catch(e){}}
 for(const name of ['whale','momentum']){$(name).open=!!saved[name];$(name).addEventListener('toggle',persist)}
 function refreshLabels(){
-$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+' · VELAS REALES';
+$('subtitle').textContent=D.timeframe.toUpperCase()+' · '+(D.candle_source||'COINBASE')+' · BTC SIGNAL';$('price').textContent=usd(D.price);$('live').textContent=D.price==null?'● SIN COTIZACIÓN':'● PRECIO RECIBIDO';$('model').textContent=fmt(D.signal==='UP'?D.up:D.signal==='DOWN'?D.down:Math.max(D.up,D.down),1)+'%';$('status').textContent=D.rows.length?'DATOS RECIBIDOS':isSubminute(D.timeframe)?'ESPERANDO OPERACIONES':'SIN VELAS';$('updated').textContent='Actualizado '+D.updated;$('viewtf').textContent=D.timeframe+(isSubminute(D.timeframe)?' · OPERACIONES OBSERVADAS':' · VELAS REALES');
 const F=D.flow,total=F.buy+F.sell,known=F.ok;
 $('watch').textContent=!known?'SIN DATOS DE FLUJO':total===0?'ESPERANDO OPERACIONES':F.direction==='NEUTRAL'?'FLUJO EQUILIBRADO':'WATCH '+F.direction;
 for(const [id,value] of [['buy',F.buy],['sell',F.sell],['buytotal',F.buy],['selltotal',F.sell]])$(id).textContent=known?compact(value):'—';
@@ -4015,6 +4064,7 @@ $('momrows').replaceChildren();
 for(const key of ['mom3','mom5','mom15']){const v=D[key],box=document.createElement('div');box.className='metric';box.innerHTML='<small>'+key.slice(3)+' MINUTOS</small><b class="'+(v>=0?'green':'red')+'">'+(v==null?'—':(v>0?'+':'')+fmt(v,2)+'%')+'</b>';$('momrows').append(box)}
 }
 refreshLabels();
+function isSubminute(timeframe){return timeframe==='15s'||timeframe==='30s'}
 const colors={ema9:'#f000ff',ema21:'#00eaff',vwap:'#6261ff',volume:'#00d7b0',rsi:'#f000ff'};
 for(const [key,label] of Object.entries({ema9:'EMA9',ema21:'EMA21',vwap:'VWAP',volume:'VOLUME',rsi:'RSI'})){const b=document.createElement('button');b.style.setProperty('--c',colors[key]);b.dataset.key=key;b.onclick=()=>{toggles[key]=!toggles[key];persist();draw()};$('toggles').append(b);b.dataset.label=label}
 // The original custom SVG/pointer engine has been fully replaced by TradingView Lightweight Charts.
@@ -4080,7 +4130,7 @@ function initChart(){
   layout:{background:{type:L.ColorType.Solid,color:'#06121a'},textColor:'#b9c8d9',fontFamily:'Inter,system-ui,sans-serif',fontSize:11},
   grid:{vertLines:{color:'#142b3a'},horzLines:{color:'#142b3a'}},
   rightPriceScale:{borderColor:'#34546c',scaleMargins:{top:.12,bottom:.17}},
-  timeScale:{borderColor:'#34546c',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:false,fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
+  timeScale:{borderColor:'#34546c',rightOffset:liveRightOffset,barSpacing:11,minBarSpacing:3,timeVisible:true,secondsVisible:isSubminute(D.timeframe),fixLeftEdge:false,fixRightEdge:false,shiftVisibleRangeOnNewBar:false},
   crosshair:{mode:L.CrosshairMode.Normal,vertLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'},horzLine:{color:'#849cb7',style:L.LineStyle.Dashed,labelBackgroundColor:'#20354c'}},
   kineticScroll:{touch:true,mouse:true},
   handleScroll:{mouseWheel:true,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true},
@@ -4127,7 +4177,15 @@ function redrawData(preserve=true){
  const oldRange=preserve?scale.getVisibleLogicalRange():null;
  const oldCandles=displayedCandles;
  const newC=chartRows(D),newN=newC.length;
- if(!newN){applyingData=false;return;}
+ if(!newN){
+  if(candleFrame)cancelAnimationFrame(candleFrame);
+  candleFrame=0;displayedCandles=[];displayedTail=null;
+  candleSeries.setData([]);candleSeries.setMarkers([]);
+  for(const series of [...Object.values(overlays),volumeSeries,rsiSeries])series.setData([]);
+  for(const line of levelLines)candleSeries.removePriceLine(line);
+  levelLines=[];applyingData=false;
+  return;
+ }
  const oldLast=oldCandles[oldCandles.length-1];
  const following=oldRange&&oldLast&&oldRange.to>=oldCandles.length-1-.75;
  updateCandles(newC,preserve);
@@ -4185,7 +4243,11 @@ window.addEventListener('message',function(event){
  const sameTimeframe=previous.timeframe===next.timeframe;
  D=next;refreshLabels();
  if(!initChart())return;
- if(!sameTimeframe){redrawData(false);return;}
+ if(!sameTimeframe){
+  lwChart.timeScale().applyOptions({secondsVisible:isSubminute(next.timeframe)});
+  redrawData(false);
+  return;
+ }
  // Native data update never rebuilds the canvas; gestures and scroll are preserved.
  redrawData(true);
 });
@@ -4775,12 +4837,12 @@ def live_dashboard():
         """, unsafe_allow_html=True)
         chart_timeframe = st.segmented_control(
             "Temporalidad del gráfico",
-            ["1m", "3m", "5m", "15m", "1h", "4h", "1D"],
+            ["15s", "30s", "1m", "3m", "5m", "15m", "1h"],
             default="1m", key="chart_timeframe", label_visibility="collapsed",
             selection_mode="single", width="stretch",
         )
         try:
-            chart_df = btc_df if chart_timeframe in ("1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
+            chart_df = btc_df if chart_timeframe in ("15s", "30s", "1m", "3m", "5m") else _neon_chart_history(chart_timeframe)
             chart_html = render_neon_chart(
                 chart_df, coinbase_live_price if coinbase_live_ok else None,
                 target, active, chart_timeframe, sig, whale, market, btc_df,
