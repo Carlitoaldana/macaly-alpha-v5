@@ -4933,15 +4933,7 @@ def live_dashboard():
 </div>
 <div class="ticker">{ticker} • SCORE {sig["final_score"]:+.2f}</div>
 """
-    # Cambia solo texto y atributos, manteniendo nodos existentes.
-    # La UI vive fuera del fragmento; este fragmento sigue calculando cada 2 s.
-    panel_data = json.dumps(panel_html, ensure_ascii=False).replace("<", "\\u003c")
-    whale_data = json.dumps(whale_event).replace("<", "\\u003c")
-    st.html(
-        "<script>window.__alphaPanelReading={html:" + panel_data + ",event:" + whale_data +
-        ",receivedAt:performance.now()};window.__alphaRenderPanel?.();</script>",
-        unsafe_allow_javascript=True,
-    )
+    _render_main_panel(panel_html, whale_event)
 
     # Panel neón: capa visual independiente. No altera el motor de señales.
     if btc_ok:
@@ -5407,43 +5399,22 @@ def render_signal_trace_page():
 
 
 
-# Raíz visual estable: no se destruye con los ciclos del fragmento.
-# Requiere Streamlit con st.html(..., unsafe_allow_javascript=True).
-_ALPHA_STABLE_PANEL = r"""
-<div id="alpha-stable-panel"></div>
+def _render_main_panel(panel_html, whale_event):
+    # Native HTML mounts even if the optional effects script is delayed.
+    event = json.dumps(whale_event).replace("<", "\\u003c")
+    st.html(
+        '<div id="alpha-stable-panel">' + panel_html + '</div>'
+        + _ALPHA_PANEL_EFFECTS
+        + '<script>window.__alphaRunPanelEffects?.(' + event + ');</script>',
+        unsafe_allow_javascript=True,
+    )
+
+
+_ALPHA_PANEL_EFFECTS = r"""
 <script>
 (function () {
-  if (window.__alphaRenderPanel) {
-    window.__alphaRenderPanel();
-    return;
-  }
+  if (window.__alphaRunPanelEffects) return;
   const getPanelRoot = () => document.getElementById('alpha-stable-panel');
-  let renderedRoot, renderedReading;
-  function reconcile(current, fresh) {
-    if (current.nodeType !== fresh.nodeType ||
-        (current.nodeType === 1 && current.tagName !== fresh.tagName)) {
-      current.replaceWith(fresh.cloneNode(true)); return;
-    }
-    if (current.nodeType === 3) {
-      if (current.nodeValue !== fresh.nodeValue) current.nodeValue = fresh.nodeValue;
-      return;
-    }
-    if (current.nodeType !== 1) return;
-    // Preservar nodos existentes evita que Safari pierda altura y posición.
-    for (const attr of Array.from(current.attributes))
-      if (!fresh.hasAttribute(attr.name)) current.removeAttribute(attr.name);
-    for (const attr of Array.from(fresh.attributes))
-      if (current.getAttribute(attr.name) !== attr.value)
-        current.setAttribute(attr.name, attr.value);
-    let i = 0;
-    while (i < fresh.childNodes.length) {
-      if (!current.childNodes[i]) current.appendChild(fresh.childNodes[i].cloneNode(true));
-      else reconcile(current.childNodes[i], fresh.childNodes[i]);
-      i++;
-    }
-    while (current.childNodes.length > fresh.childNodes.length)
-      current.lastChild.remove();
-  }
   function syncOfficialSignal() {
     const frame = document.querySelector('#alpha-chart-stable-host iframe');
     const label = frame?.contentDocument?.getElementById('signal');
@@ -5458,10 +5429,9 @@ _ALPHA_STABLE_PANEL = r"""
   window.__alphaSyncOfficialSignal = syncOfficialSignal;
   const seenWhaleEvents = new Set();
   let swimmingWhale;
-  function showWhale(root, event) {
+  function showWhale(event) {
     if (!event || seenWhaleEvents.has(event) || swimmingWhale?.isConnected) return;
-    const presignal = root.querySelector('.presignal');
-    if (!presignal) return;
+    if (!getPanelRoot()?.querySelector('.presignal')) return;
     seenWhaleEvents.add(event);
     const whale = document.createElement('div');
     swimmingWhale = whale;
@@ -5509,7 +5479,8 @@ _ALPHA_STABLE_PANEL = r"""
     const started = performance.now();
     const orbitPresignal = now => {
       const elapsed = Math.max(0,now-started);
-      if (elapsed >= duration || !presignal.isConnected || !whale.isConnected) {
+      const presignal = getPanelRoot()?.querySelector('.presignal');
+      if (elapsed >= duration || !presignal || !whale.isConnected) {
         whale.remove();
         return;
       }
@@ -5535,29 +5506,10 @@ _ALPHA_STABLE_PANEL = r"""
     };
     orbitPresignal(started);
   }
-  window.__alphaRenderPanel = function() {
-    const root = getPanelRoot();
-    const reading = window.__alphaPanelReading;
-    if (!root || !reading || (root === renderedRoot && reading === renderedReading)) return;
-    const template = document.createElement('template');
-    template.innerHTML = reading.html;
-    const incoming = template.content;
-    let i = 0;
-    while (i < incoming.childNodes.length) {
-      if (!root.childNodes[i]) root.appendChild(incoming.childNodes[i].cloneNode(true));
-      else reconcile(root.childNodes[i], incoming.childNodes[i]);
-      i++;
-    }
-    while (root.childNodes.length > incoming.childNodes.length)
-      root.lastChild.remove();
-    renderedRoot = root;
-    renderedReading = reading;
+  window.__alphaRunPanelEffects = function(event) {
+    showWhale(event);
     syncOfficialSignal();
-    if (performance.now() - reading.receivedAt < 3000) {
-      showWhale(root, reading.event);
-    }
   };
-  window.__alphaRenderPanel();
 })();
 </script>
 """
@@ -5821,7 +5773,6 @@ if page == "signal_trace":
 elif page == "settings":
     render_history_page()
 else:
-    st.html(_ALPHA_STABLE_PANEL, unsafe_allow_javascript=True)
     live_dashboard()
     # Persistent chart host: not within the periodic Streamlit fragment.
     # Initial srcdoc contains the complete original chart markup and controls.
