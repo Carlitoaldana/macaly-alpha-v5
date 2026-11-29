@@ -2774,7 +2774,7 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-const entryStatus=s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?' · DATOS ACTIVOS':' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
@@ -3061,9 +3061,9 @@ def streamlit_main():
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
     controller.__class__=Controller
-    # Las claves compartidas del servidor se cargan solo en sesiones autenticadas.
-    if password and st.session_state.get('alpha_authenticated'):
-        _auto_connect_saved(controller,_saved_kalshi_credentials(st.secrets))
+    # El fragmento puede reintentar después del tiempo de espera de Kalshi.
+    authenticated = bool(password and st.session_state.get('alpha_authenticated'))
+    credentials = _saved_kalshi_credentials(st.secrets) if authenticated else None
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
@@ -3073,6 +3073,8 @@ def streamlit_main():
 
     @st.fragment(run_every=2)
     def live_terminal():
+        if credentials is not None:
+            _auto_connect_saved(controller,credentials)
         event=terminal(snapshot=controller.snapshot(),reply=st.session_state.get('alpha_reply'),key='alpha_terminal',default=None)
         if isinstance(event,dict) and event.get('action')=='ack':
             st.session_state.alpha_reply=None
