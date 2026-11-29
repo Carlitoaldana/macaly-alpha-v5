@@ -4882,7 +4882,7 @@ def live_dashboard():
     {'<div><small>' + html.escape(ut_confirmation_note) + '</small></div>' if ut_confirmation_note else ''}
   </section>
 
-  {weakness_html}
+  <div style="display:contents">{weakness_html}</div>
 
   {pre_html}
 
@@ -4931,9 +4931,9 @@ def live_dashboard():
 
   <footer><span>BTC SIGNAL v4.6.1 &nbsp; | &nbsp; DISEÑADO PARA TRADERS REALES</span><span>MENOS RUIDO. MÁS RESULTADOS.</span></footer>
 </div>
-<div class="ticker">{ticker} • SCORE {sig["final_score"]:+.2f}</div>
+<div class="ticker">{html.escape(str(ticker))} • SCORE {sig["final_score"]:+.2f}</div>
 """
-    _render_main_panel(panel_html, whale_event)
+    _publish_main_panel(panel_html, whale_event)
 
     # Panel neón: capa visual independiente. No altera el motor de señales.
     if btc_ok:
@@ -5399,13 +5399,14 @@ def render_signal_trace_page():
 
 
 
-def _render_main_panel(panel_html, whale_event):
-    # Native HTML mounts even if the optional effects script is delayed.
-    event = json.dumps(whale_event).replace("<", "\\u003c")
+def _publish_main_panel(panel_html, whale_event):
+    # Streamlit redraws fragment elements on each tick. Send updates from here
+    # and keep the visible panel outside the fragment.
+    st.session_state["_alpha_main_panel_html"] = panel_html
+    update = json.dumps({"markup": panel_html, "whaleEvent": whale_event}).replace("<", "\\u003c")
     st.html(
-        '<div id="alpha-stable-panel">' + panel_html + '</div>'
-        + _ALPHA_PANEL_EFFECTS
-        + '<script>window.__alphaRunPanelEffects?.(' + event + ');</script>',
+        '<script>window.__alphaPendingPanel = ' + update + ';'
+        'window.__alphaUpdatePanel?.();</script>',
         unsafe_allow_javascript=True,
     )
 
@@ -5413,7 +5414,6 @@ def _render_main_panel(panel_html, whale_event):
 _ALPHA_PANEL_EFFECTS = r"""
 <script>
 (function () {
-  if (window.__alphaRunPanelEffects) return;
   const getPanelRoot = () => document.getElementById('alpha-stable-panel');
   function syncOfficialSignal() {
     const frame = document.querySelector('#alpha-chart-stable-host iframe');
@@ -5506,10 +5506,48 @@ _ALPHA_PANEL_EFFECTS = r"""
     };
     orbitPresignal(started);
   }
-  window.__alphaRunPanelEffects = function(event) {
-    showWhale(event);
+  function patchChildren(current, next) {
+    const incoming = Array.from(next.childNodes);
+    for (const [index, node] of incoming.entries()) {
+      const existing = current.childNodes[index];
+      if (!existing) {
+        current.appendChild(node.cloneNode(true));
+      } else if (existing.isEqualNode(node)) {
+        continue;
+      } else if (existing.nodeType !== node.nodeType || existing.nodeName !== node.nodeName) {
+        existing.replaceWith(node.cloneNode(true));
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        for (const attribute of Array.from(existing.attributes)) {
+          if (!node.hasAttributeNS(attribute.namespaceURI, attribute.localName)) {
+            existing.removeAttributeNS(attribute.namespaceURI, attribute.localName);
+          }
+        }
+        for (const attribute of node.attributes) {
+          if (existing.getAttributeNS(attribute.namespaceURI, attribute.localName) !== attribute.value) {
+            existing.setAttributeNS(attribute.namespaceURI, attribute.name, attribute.value);
+          }
+        }
+        patchChildren(existing, node);
+      } else {
+        existing.nodeValue = node.nodeValue;
+      }
+    }
+    while (current.childNodes.length > incoming.length) current.lastChild.remove();
+  }
+
+  window.__alphaUpdatePanel = function() {
+    const panel = getPanelRoot();
+    const update = window.__alphaPendingPanel;
+    if (!panel || !update) return;
+
+    const template = document.createElement('template');
+    template.innerHTML = update.markup;
+    patchChildren(panel, template.content);
+    window.__alphaPendingPanel = null;
+    showWhale(update.whaleEvent);
     syncOfficialSignal();
   };
+  window.__alphaUpdatePanel();
 })();
 </script>
 """
@@ -5773,7 +5811,15 @@ if page == "signal_trace":
 elif page == "settings":
     render_history_page()
 else:
+    main_panel = st.container()
     live_dashboard()
+    # Mount complete HTML once, ahead of the live controls. The first render
+    # does not depend on JavaScript or on a message from an earlier fragment.
+    main_panel.html(
+        '<div id="alpha-stable-panel">' + st.session_state["_alpha_main_panel_html"] + '</div>'
+        + _ALPHA_PANEL_EFFECTS,
+        unsafe_allow_javascript=True,
+    )
     # Persistent chart host: not within the periodic Streamlit fragment.
     # Initial srcdoc contains the complete original chart markup and controls.
     initial_html = st.session_state.get("_alpha_chart_html_initial")
