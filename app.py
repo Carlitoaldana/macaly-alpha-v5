@@ -1422,7 +1422,18 @@ class MarketData:
             except (KeyError,ValueError,TypeError):
                 return False
         if self.market and eligible(self.market):
-            m = self.get('/markets/'+quote(self.market['ticker'],safe=''))['market']
+            # Sin cuenta (solo señales) no hacen falta cotizaciones al segundo: se
+            # reutiliza la ronda ya verificada y, si Kalshi limita o falla, la lectura
+            # no se detiene. Con cuenta real siempre se exige la cotización fresca.
+            solo_senales = not isinstance(self, AccountMarketData)
+            if solo_senales and time.monotonic()-getattr(self,'market_at',0) < 10:
+                return self.market
+            try:
+                m = self.get('/markets/'+quote(self.market['ticker'],safe=''))['market']
+            except Exception:
+                if solo_senales:
+                    return self.market
+                raise
         else:
             data = self.get('/markets', {'series_ticker':'KXBTC15M','limit':100,
                        'min_close_ts':int(now.timestamp()),'max_close_ts':int(now.timestamp())+901})
@@ -1434,6 +1445,7 @@ class MarketData:
             self.market = None
             raise ValueError('Ronda sin horario o target verificable; esperando.')
         self.market = m
+        self.market_at = time.monotonic()
         return m
 
     def signal(self, market):
