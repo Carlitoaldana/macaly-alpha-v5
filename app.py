@@ -1768,9 +1768,11 @@ class Bot:
         market=self.feed.current()
         sig=self.feed.signal(market)
         signal_at=time.monotonic()
-        book=self.feed.book(market['ticker'])
+        # Sin cuenta conectada no se opera: el libro de órdenes de Kalshi exige
+        # autenticación, así que aquí no se consulta y las señales siguen fluyendo.
+        book=self.feed.book(market['ticker']) if isinstance(self,ConnectedBot) else None
         remaining=engine.get_seconds_remaining(market)
-        if remaining is None or remaining<=0 or time.monotonic()-signal_at>5:
+        if remaining is None or remaining<=0 or (book is not None and time.monotonic()-signal_at>5):
             raise ValueError('Lectura vencida durante la consulta; esperando ronda actual.')
         with self.lock:
             row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
@@ -1795,6 +1797,8 @@ class Bot:
                 self.close_requested=False
             if buy_side is None and not had_position:
                 message=state.get('opening_conflict') or 'Esperando primera señal confirmada de la ronda.'
+            if not isinstance(self,ConnectedBot):
+                message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
                            'mode':'REAL','signal':active,'candidate':sig.get('candidate'),
                            'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
@@ -3124,7 +3128,7 @@ class Controller:
         if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
             if result.get('status') != 'SIN DATOS':
-                result['message']='Lectura activa · conecta una cuenta solo para operar en real.'
+                result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
             result['totals']={k:0 for k in result['totals']}
             result['has_trades']=False
         return result
