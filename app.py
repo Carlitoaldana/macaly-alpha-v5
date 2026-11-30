@@ -1383,10 +1383,19 @@ def round_price_chart(market, signal, previous):
     if source == 'KALSHI LIVE':
         points.update((t, p) for t, p in getattr(_PRICE_OBSERVATIONS, 'chart_points', ())
                       if start <= t < end)
-    elif source == 'COINBASE':
-        observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
-        if observed is not None and start <= observed < end and signal.get('price') is not None:
-            points[observed] = signal['price']
+    # Cada lectura válida deja su punto, sin depender de la serie propia de Kalshi:
+    # al empezar una ronda esa serie puede tardar en traer datos y la gráfica
+    # quedaba vacía aunque el bot ya tuviera precio.
+    price = _plan_number(signal.get('price'))
+    if price is not None and price > 0:
+        observed = signal.get('price_observed_at')
+        if observed is None:
+            observed = getattr(_PRICE_OBSERVATIONS, 'values', {}).get(source)
+        stamp_now = time.time()
+        point_time = observed if (observed is not None and start <= observed < end
+                                  and -5 <= stamp_now-observed <= 60) else stamp_now
+        if start <= point_time < end:
+            points[point_time] = price
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
