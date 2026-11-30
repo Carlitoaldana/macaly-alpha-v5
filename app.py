@@ -3024,13 +3024,18 @@ function restoreKalshiConnection(snapshot){
     setBrowserNotice('Este navegador bloqueó recuperar la conexión.');
   }
 }
-window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
+window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
   $('#privateKey').value='';
   if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
 }if(reply?.kind==='restore_connection'){
   setBrowserNotice(reply.message);
 }if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
 window.addEventListener('resize',height);new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();
+/* Vigilante de conexión: si el servidor deja de enviar datos (iPhone en segundo plano, red caída), recarga sola. */
+window.__lastRender=Date.now();window.__lastRevive=0;
+function revive(){if(pending||Date.now()-window.__lastRevive<20000)return;window.__lastRevive=Date.now();try{window.parent.location.reload()}catch(_){try{location.reload()}catch(__){}}}
+setInterval(()=>{const quiet=Date.now()-window.__lastRender;if(quiet>30000){const fs=document.getElementById('feedStatus');if(fs)fs.textContent='● Reconectando…';revive()}},5000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-window.__lastRender>8000)revive()});
 
 </script></body></html>
 """
