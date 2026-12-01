@@ -312,6 +312,20 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
 .stApp .st-key-member_open_bot button:hover {background:#f8d987;color:#091426}
 .stApp .st-key-member_logout button {min-height:44px;border:1px solid #465873;border-radius:10px;
  color:#d1dbeb;background:#0b192a}
+
+.stApp .st-key-admin_members [data-testid="stFormSubmitButton"] button {
+ background:#e9ba5a!important;color:#081426!important;border:1px solid #e9ba5a;
+ font-weight:700;min-height:44px;
+}
+.stApp .st-key-admin_members [class*="st-key-revoke_"] [data-testid="stFormSubmitButton"] button {
+ background:#461e29!important;color:#ffe2e6!important;border-color:#cd808d;
+}
+.stApp .st-key-admin_members [data-testid="stFormSubmitButton"] button :is(p,span) {color:inherit!important}
+.stApp .st-key-admin_members [data-testid="stFormSubmitButton"] button:focus-visible {
+ outline:2px solid #f7d991;outline-offset:2px;
+}
+.jc-admin-confirmation {background:#102c29;color:#d3f8e9;border:1px solid #427564;
+ border-radius:10px;padding:.75rem 1rem}
 </style>
 """
 
@@ -339,7 +353,8 @@ def show_admin():
         ).fetchall()
     st.write(f"Cuentas registradas: {len(members)}")
     if message := st.session_state.pop("membership_feedback", None):
-        st.success(message)
+        st.markdown(f'<div class="jc-admin-confirmation" role="status">{escape(message)}</div>',
+                    unsafe_allow_html=True)
 
     matches = [(email, expiry) for email, expiry in members if query in email]
     if not matches:
@@ -458,7 +473,8 @@ def show_admin_portal(email):
             return
         alpha_bot.streamlit_main(db_path=member_bot_path(email))
     else:
-        show_admin()
+        with st.container(key="admin_members"):
+            show_admin()
 
 
 
