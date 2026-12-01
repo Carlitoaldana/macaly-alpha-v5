@@ -2143,10 +2143,6 @@ class ConnectedBot(Bot):
         plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
               'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
               'martingale_level':progression['level'] if progression['enabled'] else None}
-        access_allowed = getattr(self, 'access_allowed', None)
-        if access_allowed is not None and not access_allowed():
-            self.running = False
-            return 'Acceso inactivo. Entradas pausadas.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
@@ -2165,10 +2161,6 @@ class ConnectedBot(Bot):
         self._intent('sell',p['side'],p['ticker'],p['quantity'],limit,{'trade_id':p['id'],'reason':reason})
     def step(self):
         with self.lock:
-            access_allowed = getattr(self, 'access_allowed', None)
-            if self.running and access_allowed is not None and not access_allowed():
-                self.running = False
-                self.pause_reason = 'Acceso inactivo. Entradas pausadas.'
             self.reconcile_orders()
             self.account_cash=self.account.balance();self.balance_at=time.monotonic()
         super().step()
@@ -2211,12 +2203,7 @@ def _connect_kalshi(controller,payload):
         if linked is None:
             base=Path(root.db.execute('PRAGMA database_list').fetchone()[2] or ROOT/'data'/'alpha.sqlite3')
             path=base.with_name(base.stem+'.kalshi-'+client.identity+'.sqlite3');path.parent.mkdir(parents=True,exist_ok=True)
-            lock_directory = getattr(root, 'portal_account_locks', None)
-            lock_path = Path(str(path) + '.lock')
-            if lock_directory is not None:
-                lock_directory.mkdir(parents=True, exist_ok=True)
-                lock_path = lock_directory / (client.identity + '.lock')
-            process_lock=open(lock_path,'a+')
+            process_lock=open(str(path)+'.lock','a+')
             try:
                 if os.name=='nt':
                     import msvcrt
@@ -2229,7 +2216,6 @@ def _connect_kalshi(controller,payload):
             linked=None
             try:
                 linked=ConnectedBot(path,client);linked._process_lock=process_lock
-                linked.access_allowed = getattr(root, 'access_allowed', None)
                 # Hereda los ajustes; cada cuenta conserva un historial propio.
                 if not linked.kv('account_configured'):
                     linked.settings=dict(root.settings);linked.put('settings',linked.settings);linked.put('account_configured',True);linked.db.commit()
@@ -3265,8 +3251,8 @@ def _runtime_registry():
     return sys.modules.setdefault(candidate.__name__,candidate)
 
 
-def _shared_runtime_bot(db_path=None):
-    db=Path(db_path or os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
+def _shared_runtime_bot():
+    db=Path(os.environ.get('ALPHA_DB',ROOT/'data'/'alpha.sqlite3'))
     db=db.resolve()
     key=str(db)
     registry=_runtime_registry()
@@ -3325,18 +3311,14 @@ def _shared_runtime_bot(db_path=None):
         return bot
 
 
-def streamlit_main(*, db_path=None, access_allowed=None):
+def streamlit_main():
     import streamlit as st
     import streamlit.components.v1 as components
     import tempfile
-    if db_path is None:
-        st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
+    st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
     st.markdown('<style>.block-container{padding:0!important;max-width:100%!important}header,footer{display:none!important}.stApp{background:#080e22}</style>',unsafe_allow_html=True)
     try:
-        bot=_shared_runtime_bot(db_path)
-        bot.access_allowed = access_allowed
-        if db_path is not None:
-            bot.portal_account_locks = Path(db_path).parent.parent / "kalshi-locks"
+        bot=_shared_runtime_bot()
     except (OSError,RuntimeError):
         st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
         st.stop()
@@ -3347,7 +3329,7 @@ def streamlit_main(*, db_path=None, access_allowed=None):
         st.session_state.alpha_reply=None
     controller.__class__=Controller
     # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
-    credentials = ('', '') if db_path is not None else _saved_kalshi_credentials(st.secrets)
+    credentials = _saved_kalshi_credentials(st.secrets)
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
@@ -3357,19 +3339,25 @@ def streamlit_main(*, db_path=None, access_allowed=None):
 
     @st.fragment(run_every=2)
     def live_terminal():
-        if access_allowed is not None and not access_allowed():
-            st.session_state.pop('portal_bot_open', None)
-            st.rerun()
         if credentials is not None:
             _auto_connect_saved(controller,credentials)
         event=terminal(snapshot=controller.snapshot(),reply=st.session_state.get('alpha_reply'),key='alpha_terminal',default=None)
         if isinstance(event,dict) and event.get('action')=='ack':
             st.session_state.alpha_reply=None
         elif isinstance(event,dict) and event.get('id') not in controller.seen:
-            if access_allowed is not None and not access_allowed():
-                st.session_state.pop('portal_bot_open', None)
-                st.rerun()
             reply=controller.handle(event)
             if reply:
                 st.session_state.alpha_reply=reply
     live_terminal()
+
+if __name__=='__main__':
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    if get_script_run_ctx(suppress_warning=True) is None:
+        import sys
+        from streamlit.web import cli as streamlit_cli
+        sys.argv=['streamlit','run',str(Path(__file__).resolve()),
+                  '--server.address',os.environ.get('BIND','127.0.0.1'),
+                  '--server.port',os.environ.get('PORT','8501'),'--server.headless','true']
+        raise SystemExit(streamlit_cli.main())
+    else:
+        streamlit_main()
