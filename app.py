@@ -1525,11 +1525,16 @@ def fill_book(levels, quantity, limit=None):
     return None
 
 def size_for_budget(levels, dollars, fee_cents, limit):
+    """Size to the requested spend, but accept available partial depth.
+
+    The old implementation returned None whenever the book ran out before
+    consuming the entire budget. That incorrectly treated partial liquidity
+    as zero liquidity and blocked an otherwise valid IOC order.
+    """
     remaining = Decimal(str(dollars)) * 100
     fee = Decimal(str(fee_cents))
     quantity = 0
     value = Decimal('0')
-    last_unit = None
     for raw_price, raw_size in sorted(levels):
         price = Decimal(str(raw_price))
         if price > Decimal(str(limit)):
@@ -1541,19 +1546,15 @@ def size_for_budget(levels, dollars, fee_cents, limit):
         if available <= 0:
             continue
         affordable = int(remaining // unit)
-        if affordable == 0:
+        if affordable <= 0:
             break
         take = min(available, affordable)
         quantity += take
         value += price * take
         remaining -= unit * take
-        last_unit = unit
         if take < available:
             break
-    else:
-        if last_unit is not None and remaining >= last_unit:
-            return None
-    if quantity == 0:
+    if quantity <= 0:
         return None
     return quantity, float(value / quantity)
 
@@ -1755,11 +1756,14 @@ class Bot:
         count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan()
-        allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
-        if budget<=0:return 'Saldo disponible agotado.'
+        # REAL account cash is authoritative; the old local ledger/starting
+        # balance and max_trade_dollars must not silently cap the requested bet.
+        available_cash = self.account.balance() if isinstance(self, ConnectedBot) else max(0.0,total['cash'])
+        allocation = progression['budget'] if progression['enabled'] else available_cash*s['risk_pct']/100
+        budget = min(max(0.0, available_cash), max(0.0, allocation))
+        if budget<=0:return 'Saldo disponible agotado en Kalshi.'
         sized=size_for_budget(book[side]['asks'],budget,s['fee_cents_per_contract'],s['max_entry_cents'])
-        if sized is None:return 'Sin liquidez suficiente para el importe configurado dentro del precio máximo.'
+        if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
         quantity,price=sized
         fee=quantity*s['fee_cents_per_contract']/100
         cost=price*quantity/100+fee
@@ -2014,7 +2018,7 @@ class ConnectedBot(Bot):
         book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
         body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
               'count':format(Decimal(str(count)),'.2f'),'price':format(Decimal(str(yes_price))/100,'.4f'),
-              'time_in_force':'fill_or_kill' if action=='buy' else 'immediate_or_cancel',
+              'time_in_force':'immediate_or_cancel',
               'self_trade_prevention_type':'taker_at_cross','reduce_only':action=='sell',
               'cancel_order_on_pause':True}
         plan={**plan,'body':body}
@@ -2123,30 +2127,25 @@ class ConnectedBot(Bot):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
         progression=self.martingale_plan()
-        cash=min(self.totals()['cash'],self.account_cash)
+        cash=max(0.0,self.account_cash)
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
-        series=self.feed.get('/series/KXBTC15M')['series']
-        event=self.feed.get('/events/'+quote(market['event_ticker'],safe=''))['event']
-        fee_type=event.get('fee_type_override') or series.get('fee_type')
-        mult=event.get('fee_multiplier_override')
-        mult=_plan_number(series.get('fee_multiplier') if mult is None else mult)
-        if fee_type not in ('quadratic','quadratic_with_maker_fees') or mult is None or mult<0:
-            return 'Comisión de este mercado no verificable; no se envía la compra.'
+        budget=min(cash,max(0.0,allocation))
         limit=int(self.settings['max_entry_cents'])
-        # Conservative fee reserve in addition to the maximum contract price.
-        reserve=.07*mult+.01
-        qty=min(quantity,int(max(0,budget-.01)/(limit/100+reserve)))
-        if qty<1:return 'El porcentaje asignado no alcanza para un contrato y sus comisiones.'
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        if fill_book([x for x in fresh[side]['asks'] if x[0]<=limit],qty) is None:return 'Sin liquidez actual dentro del precio máximo.'
+        # Re-size once against the fresh authenticated balance and fresh asks.
+        # No max_trade_dollars cap, synthetic fee reserve, or all-depth-required
+        # rejection. IOC lets Kalshi fill what is actually available at/below limit.
+        sized=size_for_budget(fresh[side]['asks'],budget,self.settings['fee_cents_per_contract'],limit)
+        if sized is None:return 'Sin contratos disponibles al precio máximo configurado; no se envió ninguna orden.'
+        qty,avg_price=sized
+        if qty<1:return 'El importe disponible no alcanza para un contrato al precio máximo.'
         plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
               'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
               'martingale_level':progression['level'] if progression['enabled'] else None}
         self._intent('buy',side,market['ticker'],qty,limit,plan)
-        return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
+        return f'Orden IOC enviada: hasta {qty} contrato(s), importe objetivo ${budget:.2f}; se registra solo lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
         if self.pending_orders():return
         if settlement:
@@ -2552,11 +2551,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <article class="panel">
 <h2>Control principal</h2>
 <div class="body">
-<div class="field">
-<label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
-</label>
-<input type="number" name="balance" value="50" min="1" max="1000000" required>
-</div>
+<input type="hidden" name="balance" value="50" disabled>
 <div class="field">
 <label>Meta de ganancia acumulada ($)</label>
 <input type="number" name="goal" value="50" min="0" required><small>No se reinicia cada día. Ejemplo: capital $20 + meta $10 = saldo objetivo $30. Al alcanzarla se detienen las entradas.</small>
@@ -2712,7 +2707,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <label>Clave privada</label>
 <textarea id="privateKey" class="wide" style="max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
 </div>
-<p class="muted">Para reconectar tras reinicios, configura KALSHI_API_KEY (o KALSHI_API_KEY_ID) y KALSHI_PRIVATE_KEY en los secretos del servidor. No se requiere contraseña de ALPHA EDGE.</p>
+<p class="muted">Para conectar automáticamente, configura KALSHI_API_KEY (o KALSHI_API_KEY_ID) y KALSHI_PRIVATE_KEY en los secretos del servidor. No se requiere contraseña. Si conectas aquí, este navegador puede recuperar la cuenta mientras el servidor siga encendido.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
 </div>
 </article>
@@ -3011,7 +3006,7 @@ let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.t
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}net+=(value-p.entry*p.quantity)/100-p.entry_fee-s.settings.fee_cents_per_contract*p.quantity/100}
 setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));setText($('#unrealized'),marked?((net>0?'+':'')+money(net)):'—');$('#unrealized').style.color=marked&&s.positions.length?(net>0?'#34d399':net<0?'#f87171':'inherit'):'inherit';setText($('#positionNote'),s.positions.length?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
-if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
+if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=true;
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
@@ -3183,9 +3178,7 @@ def _saved_kalshi_credentials(secrets_source=None):
             try:value=secrets_source.get(name,'')
             except Exception:value=''
         return value.strip() if isinstance(value,str) else ''
-    # Accept both common names for the Kalshi API key ID.
-    key_id=read('KALSHI_API_KEY') or read('KALSHI_API_KEY_ID')
-    pem=read('KALSHI_PRIVATE_KEY')
+    key_id=read('KALSHI_API_KEY_ID') or read('KALSHI_API_KEY');pem=read('KALSHI_PRIVATE_KEY')
     # Accept multiline secrets as well as escaped newlines in environment values.
     return key_id,pem.replace('\\n','\n')
 
@@ -3320,6 +3313,18 @@ def streamlit_main():
     st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
     st.markdown('<style>.block-container{padding:0!important;max-width:100%!important}header,footer{display:none!important}.stApp{background:#080e22}</style>',unsafe_allow_html=True)
     try:
+        password=os.environ.get('ALPHA_PASSWORD') or st.secrets.get('ALPHA_PASSWORD','')
+    except Exception:
+        password=os.environ.get('ALPHA_PASSWORD','')
+    if password and not st.session_state.get('alpha_authenticated'):
+        supplied=st.text_input('Contraseña de ALPHA EDGE',type='password')
+        if st.button('Entrar'):
+            if hmac.compare_digest(supplied.encode(),password.encode()):
+                st.session_state.alpha_authenticated=True;st.rerun()
+            else:st.error('Contraseña incorrecta.')
+        st.stop()
+
+    try:
         bot=_shared_runtime_bot()
     except (OSError,RuntimeError):
         st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
@@ -3330,8 +3335,9 @@ def streamlit_main():
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
     controller.__class__=Controller
-    # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
-    credentials = _saved_kalshi_credentials(st.secrets)
+    # El fragmento puede reintentar después del tiempo de espera de Kalshi.
+    authenticated = bool(password and st.session_state.get('alpha_authenticated'))
+    credentials = _saved_kalshi_credentials(st.secrets) if authenticated else None
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
