@@ -1525,11 +1525,14 @@ def fill_book(levels, quantity, limit=None):
     return None
 
 def size_for_budget(levels, dollars, fee_cents, limit):
+    """Calcula contratos disponibles dentro del límite y presupuesto.
+    Devuelve la cantidad parcial realmente disponible; nunca exige agotar el presupuesto.
+    fee_cents se conserva para compatibilidad con el modo de simulación.
+    """
     remaining = Decimal(str(dollars)) * 100
     fee = Decimal(str(fee_cents))
     quantity = 0
     value = Decimal('0')
-    last_unit = None
     for raw_price, raw_size in sorted(levels):
         price = Decimal(str(raw_price))
         if price > Decimal(str(limit)):
@@ -1541,19 +1544,15 @@ def size_for_budget(levels, dollars, fee_cents, limit):
         if available <= 0:
             continue
         affordable = int(remaining // unit)
-        if affordable == 0:
+        if affordable <= 0:
             break
         take = min(available, affordable)
         quantity += take
         value += price * take
         remaining -= unit * take
-        last_unit = unit
         if take < available:
             break
-    else:
-        if last_unit is not None and remaining >= last_unit:
-            return None
-    if quantity == 0:
+    if quantity <= 0:
         return None
     return quantity, float(value / quantity)
 
@@ -1758,10 +1757,14 @@ class Bot:
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
         budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
-        sized=size_for_budget(book[side]['asks'],budget,s['fee_cents_per_contract'],s['max_entry_cents'])
-        if sized is None:return 'Sin liquidez suficiente para el importe configurado dentro del precio máximo.'
+        # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
+        # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
+        # configurable del simulador para bloquear la entrada.
+        entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
+        sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
+        if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
         quantity,price=sized
-        fee=quantity*s['fee_cents_per_contract']/100
+        fee=quantity*entry_fee_rate/100
         cost=price*quantity/100+fee
         if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
         return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
@@ -2126,22 +2129,17 @@ class ConnectedBot(Bot):
         cash=min(self.totals()['cash'],self.account_cash)
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
         budget=min(self.settings['max_trade_dollars'],cash,allocation)
-        series=self.feed.get('/series/KXBTC15M')['series']
-        event=self.feed.get('/events/'+quote(market['event_ticker'],safe=''))['event']
-        fee_type=event.get('fee_type_override') or series.get('fee_type')
-        mult=event.get('fee_multiplier_override')
-        mult=_plan_number(series.get('fee_multiplier') if mult is None else mult)
-        if fee_type not in ('quadratic','quadratic_with_maker_fees') or mult is None or mult<0:
-            return 'Comisión de este mercado no verificable; no se envía la compra.'
         limit=int(self.settings['max_entry_cents'])
-        # Conservative fee reserve in addition to the maximum contract price.
-        reserve=.07*mult+.01
-        qty=min(quantity,int(max(0,budget-.01)/(limit/100+reserve)))
-        if qty<1:return 'El porcentaje asignado no alcanza para un contrato y sus comisiones.'
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        if fill_book([x for x in fresh[side]['asks'] if x[0]<=limit],qty) is None:return 'Sin liquidez actual dentro del precio máximo.'
+        # Recalcular con el libro fresco: el tope es el precio configurado,
+        # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
+        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
+        sized=size_for_budget(fresh_asks,budget,0,limit)
+        if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
+        qty,avg_price=sized
+        if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
         plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
               'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
               'martingale_level':progression['level'] if progression['enabled'] else None}
