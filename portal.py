@@ -71,17 +71,63 @@ header, footer {visibility:hidden}
 div[data-testid="stForm"] {background:#091a2e;border:1px solid #d7a94e;
  border-radius:20px;padding:1.35rem}
 div[data-testid="stForm"] h2 {text-align:center;color:#fff3d5;padding-top:0}
-div[data-testid="stWidgetLabel"] p {color:#fff3d5}
-div[data-baseweb="input"] {background:#071529;border:1px solid #6a83a3}
-div[data-baseweb="input"] input {color:#fff3d5}
+/* Explicit colors override Streamlit's light theme and Safari autofill. */
+.stApp [data-testid="stWidgetLabel"],
+.stApp [data-testid="stWidgetLabel"] * {
+ color:#fff3d5 !important;
+}
+.stApp [data-testid="stTextInput"] [data-baseweb="input"],
+.stApp [data-testid="stTextInput"] [data-baseweb="base-input"],
+.stApp [data-testid="stTextInput"] input {
+ background-color:#071529 !important;
+ color:#fff3d5 !important;
+}
+.stApp [data-testid="stTextInput"] [data-baseweb="input"] {
+ border:1px solid #6a83a3;
+}
+.stApp [data-testid="stTextInput"] input {
+ -webkit-text-fill-color:#fff3d5 !important;
+ caret-color:#fff3d5;
+}
+.stApp [data-testid="stTextInput"] input:-webkit-autofill {
+ -webkit-box-shadow:0 0 0 100px #071529 inset;
+}
+.stApp [data-testid="stTextInput"] button {
+ background-color:#071529 !important;
+ color:#fff3d5 !important;
+}
 button[kind="primaryFormSubmit"] {background:#e8b952;color:#071124;border:0;font-weight:750}
 div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px solid #d7a94e}
 .alpha-plan {display:flex;justify-content:space-between;align-items:center;gap:.6rem;
  border:1px solid #d7a94e;border-radius:13px;padding:.8rem 1rem;
  color:#fff3d5;background:#091a2e;font-size:1rem}
 .alpha-plan strong {color:#ffda83}
+.alpha-payment {background:#091a2e;border:1px solid #d7a94e;border-radius:18px;
+ padding:1.15rem;color:#fff3d5}
+.alpha-payment h2 {color:#ffda83;font-size:1.2rem;margin:0 0 .85rem;padding:0}
+.alpha-payment p {color:#fff3d5;margin:.8rem 0 0;line-height:1.55}
+.alpha-payment p strong {color:#ffda83}
+.alpha-payment .alpha-plan {border-color:#8e713e}
+.alpha-payment .alpha-payment-footer {border-top:1px solid #8e713e;
+ padding-top:.75rem;text-align:center;color:#dfd3ba;font-size:.88rem}
 </style>
 """
+
+def show_payment_details():
+    st.markdown(
+        """
+        <section class="alpha-payment" aria-labelledby="alpha-payment-heading">
+          <h2 id="alpha-payment-heading">Plan y activación</h2>
+          <div class="alpha-plan"><span>Plan mensual</span><strong>$35 USD al mes</strong></div>
+          <p><strong>Pago únicamente por Zelle.</strong><br>
+             Número de Zelle: <strong>786-444-5206</strong></p>
+          <p>Después de crear tu cuenta y hacer el pago, avisa al administrador.
+             El acceso requiere confirmación del pago y aprobación manual.</p>
+          <p class="alpha-payment-footer">Portal privado · Activación manual</p>
+        </section>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def show_portal():
@@ -99,6 +145,7 @@ def show_portal():
                 st.dataframe([{"Correo electrónico": member[0]} for member in members], hide_index=True)
         else:
             st.info("Cuenta creada. La activación del plan y la conexión con Kalshi están pendientes.")
+            show_payment_details()
         if st.button("Cerrar sesión", use_container_width=True):
             del st.session_state["portal_email"]
             st.rerun()
@@ -125,10 +172,10 @@ def show_portal():
                 st.rerun()
             else:
                 st.error("Correo o contraseña incorrectos.")
-    st.markdown('<div class="alpha-plan"><span>Plan mensual</span><strong>$35 USD al mes</strong></div>', unsafe_allow_html=True)
     if st.button("Volver a iniciar sesión" if signing_up else "Crear cuenta", use_container_width=True):
         st.session_state["portal_signup"] = not signing_up
         st.rerun()
+    show_payment_details()
 
 
 EMBLEM = (
