@@ -1813,7 +1813,19 @@ class Bot:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
             buy_side=state.get('first_direction')
-            message=self.enter(market,book,buy_side,remaining,signal=sig) if not had_position else 'Gestión de posición abierta.'
+            if had_position:
+                message='Gestión de posición abierta.'
+            elif time.monotonic()<getattr(self,'_enter_block_until',0):
+                message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
+            else:
+                try:
+                    message=self.enter(market,book,buy_side,remaining,signal=sig)
+                except Exception as exc:
+                    # Un fallo al comprar no debe congelar los datos del mercado.
+                    message=f'{type(exc).__name__}: {exc}'
+                    self._enter_block_until=time.monotonic()+20
+                    self._enter_block_msg=message
+                    self.event('ERROR DE ENTRADA',message[:400])
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             if buy_side is None and not had_position:
@@ -1861,9 +1873,10 @@ class Bot:
 
 
 class KalshiAPIError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, where='', detail=''):
         self.code=code
-        super().__init__('Kalshi limita las consultas (HTTP 429). Se esperará antes de reintentar; no necesitas generar otra clave por este error.' if code==429 else f'Kalshi respondió HTTP {code}. Revisa permisos, entorno y disponibilidad de la API.')
+        extra=(' ['+where+']' if where else '')+((' '+detail) if detail else '')
+        super().__init__('Kalshi limita las consultas (HTTP 429). Se esperará antes de reintentar; no necesitas generar otra clave por este error.' if code==429 else f'Kalshi respondió HTTP {code}{extra}. Revisa permisos, entorno y disponibilidad de la API.')
 
 
 class KalshiAccount:
@@ -1914,7 +1927,9 @@ class KalshiAccount:
             with urlopen(Request(url,headers=headers,data=data,method=method),timeout=8) as response:
                 result=json.load(response)
         except HTTPError as exc:
-            error=KalshiAPIError(exc.code)
+            try:detail=exc.read().decode('utf-8','replace').replace('\n',' ')[:300]
+            except Exception:detail=''
+            error=KalshiAPIError(exc.code,method+' '+path,detail)
             try:error.retry_after=float(exc.headers.get('Retry-After',30))
             except (ValueError,TypeError,AttributeError):error.retry_after=30
             raise error from None
