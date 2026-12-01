@@ -296,6 +296,22 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
 .st-key-admin_navigation [role="radiogroup"] label:has(input:checked) p {color:#ffdc90 !important}
 .st-key-admin_navigation [role="radiogroup"] label:focus-within {outline:2px solid #e8b952}
 .stApp .st-key-admin_logout button {min-height:44px;border-color:#465873;font-size:.875rem}
+
+.st-key-member_account {max-width:410px;margin-inline:auto}
+.st-key-member_account h1 {font-size:clamp(1.6rem,6vw,2rem);padding:0}
+.jc-membership {background:#0c1b30;border:1px solid #594b34;border-radius:16px;
+ padding:1rem 1.05rem;color:#f6eedc}
+.jc-membership-status {display:flex;align-items:center;gap:.5rem;margin-bottom:.8rem;
+ font-size:.85rem;font-weight:700;color:#8ee2c1}
+.jc-membership-status::before {content:"";width:.48rem;height:.48rem;border-radius:50%;background:currentColor}
+.jc-membership-inactive .jc-membership-status {color:#efca85;margin:0}
+.jc-membership small {display:block;color:#b7c5d9;margin-bottom:.2rem}
+.jc-membership strong {font-size:1rem;font-variant-numeric:tabular-nums}
+.stApp .st-key-member_open_bot button {min-height:48px;border:1px solid #edc572;
+ border-radius:11px;background:linear-gradient(105deg,#dfab43,#f6d17c);color:#091426;font-weight:750}
+.stApp .st-key-member_open_bot button:hover {background:#f8d987;color:#091426}
+.stApp .st-key-member_logout button {min-height:44px;border:1px solid #465873;border-radius:10px;
+ color:#d1dbeb;background:#0b192a}
 </style>
 """
 
@@ -386,12 +402,21 @@ def show_member(email):
     expiry = membership_expiry(email)
     status = membership_status(expiry, int(time.time()))
     if status == "Activo":
-        st.success(f"Plan activo hasta {expiration_label(expiry)} (Miami).")
-        if st.button("Abrir mi bot", type="primary", use_container_width=True):
+        st.markdown(
+            f'<section class="jc-membership" aria-label="Estado de la membresía">'
+            f'<div class="jc-membership-status">Plan activo</div>'
+            f'<small>Vence · hora de Miami</small><strong>{expiration_label(expiry)}</strong></section>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Abrir mi bot", type="primary", key="member_open_bot", use_container_width=True):
             st.session_state["portal_bot_open"] = True
             st.rerun()
     else:
-        st.info(f"Estado de acceso: {status}.")
+        st.markdown(
+            f'<section class="jc-membership jc-membership-inactive" aria-label="Estado de la membresía">'
+            f'<div class="jc-membership-status">Acceso {status.lower()}</div></section>',
+            unsafe_allow_html=True,
+        )
         show_payment_details()
 
 
@@ -454,10 +479,11 @@ def show_portal():
         return
     st.markdown(f'<img class="alpha-logo" src="data:image/webp;base64,{EMBLEM}" alt="JC Alpha Edge">', unsafe_allow_html=True)
     if email:
-        st.title("Mi cuenta")
-        show_member(email)
-        if st.button("Cerrar sesión", use_container_width=True):
-            logout()
+        with st.container(key="member_account"):
+            st.title("Mi cuenta")
+            show_member(email)
+            if st.button("Cerrar sesión", key="member_logout", use_container_width=True):
+                logout()
         return
 
     signing_up = st.session_state.get("portal_signup", False)
