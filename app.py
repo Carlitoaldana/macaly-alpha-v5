@@ -1756,9 +1756,10 @@ class Bot:
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan()
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
+        budget = min(max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
-        sized=size_for_budget(book[side]['asks'],budget,s['fee_cents_per_contract'],s['max_entry_cents'])
+        # El importe seleccionado es el principal de la compra; no se descuenta una reserva estimada.
+        sized=size_for_budget(book[side]['asks'],budget,0,s['max_entry_cents'])
         if sized is None:return 'Sin liquidez suficiente para el importe configurado dentro del precio máximo.'
         quantity,price=sized
         fee=quantity*s['fee_cents_per_contract']/100
@@ -1867,7 +1868,7 @@ class Bot:
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
                           events=[dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 60')])
-            result['account_note']='Capital inicial configurable con entradas pausadas y sin posición. Operaciones anteriores conservadas en el historial.'
+            result['account_note']='El importe de cada compra se calcula desde el porcentaje de saldo o la Martingala seleccionada.'
             result['rounds']=[{'ticker':r['ticker'],**json.loads(r['state'])} for r in self.db.execute('SELECT * FROM rounds ORDER BY rowid DESC LIMIT 50')]
             return clean_json(result)
 
@@ -2014,9 +2015,9 @@ class ConnectedBot(Bot):
         book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
         body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
               'count':format(Decimal(str(count)),'.2f'),'price':format(Decimal(str(yes_price))/100,'.4f'),
-              'time_in_force':'fill_or_kill' if action=='buy' else 'immediate_or_cancel',
+              'time_in_force':'immediate_or_cancel',
               'self_trade_prevention_type':'taker_at_cross','reduce_only':action=='sell',
-              'cancel_order_on_pause':True}
+              'cancel_order_on_pause':False}
         plan={**plan,'body':body}
         self.db.execute('INSERT INTO account_orders VALUES (?,?,?,?,?,?,?,?)',
                         (client_id,ticker,action,side,None,'pending',dumps(plan),stamp()))
@@ -2122,22 +2123,12 @@ class ConnectedBot(Bot):
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-        progression=self.martingale_plan()
-        cash=min(self.totals()['cash'],self.account_cash)
-        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
-        series=self.feed.get('/series/KXBTC15M')['series']
-        event=self.feed.get('/events/'+quote(market['event_ticker'],safe=''))['event']
-        fee_type=event.get('fee_type_override') or series.get('fee_type')
-        mult=event.get('fee_multiplier_override')
-        mult=_plan_number(series.get('fee_multiplier') if mult is None else mult)
-        if fee_type not in ('quadratic','quadratic_with_maker_fees') or mult is None or mult<0:
-            return 'Comisión de este mercado no verificable; no se envía la compra.'
+        # No recalcular ni reducir el importe ya dimensionado por la selección del usuario.
+        # Kalshi confirma el importe realmente ejecutado; el saldo real sigue siendo la autoridad final.
+        self.account_cash=self.account.balance()
         limit=int(self.settings['max_entry_cents'])
-        # Conservative fee reserve in addition to the maximum contract price.
-        reserve=.07*mult+.01
-        qty=min(quantity,int(max(0,budget-.01)/(limit/100+reserve)))
-        if qty<1:return 'El porcentaje asignado no alcanza para un contrato y sus comisiones.'
+        qty=quantity
+        if qty<1:return 'El importe seleccionado no alcanza para una unidad al precio disponible.'
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
@@ -2553,16 +2544,11 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <h2>Control principal</h2>
 <div class="body">
 <div class="field">
-<label>Capital asignado al bot ($)<small><span id="cashLabel">Capital asignado</span></small>
-</label>
-<input type="number" name="balance" value="50" min="1" max="1000000" required>
-</div>
-<div class="field">
 <label>Meta de ganancia acumulada ($)</label>
 <input type="number" name="goal" value="50" min="0" required><small>No se reinicia cada día. Ejemplo: capital $20 + meta $10 = saldo objetivo $30. Al alcanzarla se detienen las entradas.</small>
 </div>
 <input type="hidden" name="contracts" value="1">
-<input type="hidden" name="maxTrade" value="10">
+
 
 <div class="field">
 <label>Porcentaje del saldo por apuesta (%)</label>
@@ -2764,7 +2750,7 @@ form.onsubmit=e=>{
     const el=form.elements[name];
     if(!el.disabled)cfg[names[name]]=el.type==='checkbox'?el.checked:Number(el.value);
   }
-  if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
+  
   action('settings',cfg);
 };
 $('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
