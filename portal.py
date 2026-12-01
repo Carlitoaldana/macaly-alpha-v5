@@ -3,15 +3,21 @@ import hashlib
 import hmac
 import os
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from html import escape
+from zoneinfo import ZoneInfo
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import time
 
 import streamlit as st
 
 ADMIN_EMAIL = os.getenv("PORTAL_ADMIN_EMAIL", "juancarlosaldana88@gmail.com").strip().casefold()
 DB_PATH = Path(os.getenv("PORTAL_DB", "data/portal.sqlite3"))
+PLAN_SECONDS = 30 * 24 * 60 * 60
+MIAMI = ZoneInfo("America/New_York")
 EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
 
@@ -23,6 +29,9 @@ def database():
         with connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS accounts (
                 email TEXT PRIMARY KEY, salt BLOB NOT NULL, password_hash BLOB NOT NULL
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS memberships (
+                email TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
             )""")
             yield connection
     finally:
@@ -60,6 +69,31 @@ def authenticate(email, password):
     salt = account[0] if account else bytes(16)
     candidate = password_hash(password, salt)
     return account is not None and hmac.compare_digest(candidate, account[1])
+
+
+def membership_status(expires_at, now):
+    if expires_at is None:
+        return "Pendiente"
+    if expires_at == 0:
+        return "Revocado"
+    return "Activo" if expires_at > now else "Vencido"
+
+
+def change_membership(email, *, activate, now):
+    with database() as db:
+        db.execute(
+            """INSERT INTO memberships (email, expires_at)
+               SELECT email, :expiry FROM accounts WHERE email = :email
+               ON CONFLICT(email) DO UPDATE SET expires_at =
+                   CASE WHEN :activate THEN MAX(memberships.expires_at, :now) + :duration
+                        ELSE 0 END""",
+            {"email": email, "expiry": now + PLAN_SECONDS if activate else 0,
+             "activate": activate, "now": now, "duration": PLAN_SECONDS},
+        )
+
+
+def expiration_label(expires_at):
+    return datetime.fromtimestamp(expires_at, timezone.utc).astimezone(MIAMI).strftime("%d/%m/%Y · %I:%M %p")
 
 
 STYLE = """
@@ -110,6 +144,16 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
 .alpha-payment .alpha-plan {border-color:#8e713e}
 .alpha-payment .alpha-payment-footer {border-top:1px solid #8e713e;
  padding-top:.75rem;text-align:center;color:#dfd3ba;font-size:.88rem}
+ .stApp [data-testid="stExpander"] details {background:#091a2e;border:1px solid #425674;border-radius:14px}
+.stApp [data-testid="stExpander"] summary,
+.stApp [data-testid="stExpander"] summary * {color:#fff3d5 !important}
+.stApp [data-testid="stExpander"] summary {background:#10243b;overflow-wrap:anywhere}
+.stApp [data-testid="stExpander"] summary:hover {background:#19334d}
+.alpha-member {color:#fff3d5;line-height:1.65;overflow-wrap:anywhere;margin:.25rem 0 .75rem}
+.alpha-member strong {color:#ffda83}
+.stApp [data-testid="stTextInput"] input::placeholder {
+ color:#b1c1d6 !important;-webkit-text-fill-color:#b1c1d6 !important
+}
 </style>
 """
 
@@ -130,22 +174,81 @@ def show_payment_details():
     )
 
 
+def show_admin():
+    st.title("Administración")
+    query = st.text_input("Buscar por correo", placeholder="Escribe parte del correo").strip().casefold()
+    with database() as db:
+        members = db.execute(
+            """SELECT a.email, m.expires_at FROM accounts a
+               LEFT JOIN memberships m ON a.email = m.email ORDER BY a.email"""
+        ).fetchall()
+    st.write(f"Cuentas registradas: {len(members)}")
+    if message := st.session_state.pop("membership_feedback", None):
+        st.success(message)
+
+    matches = [(email, expiry) for email, expiry in members if query in email]
+    if not matches:
+        st.write("No hay cuentas que coincidan." if query else "Todavía no hay clientes registrados.")
+
+    now = int(time.time())
+    for email, expiry in matches:
+        status = membership_status(expiry, now)
+        label = f"{email} · {status}"
+        with st.expander(escape(label)):
+            dates = ""
+            if expiry:
+                days = max(0, (expiry - now + 86399) // 86400)
+                dates = f"<br><strong>Vencimiento:</strong> {expiration_label(expiry)} (Miami)<br><strong>Días restantes:</strong> {days}"
+            st.markdown(f'<div class="alpha-member"><strong>Estado:</strong> {status}{dates}</div>',
+                        unsafe_allow_html=True)
+            with st.form(f"renew_{email}"):
+                paid = st.checkbox("Confirmé el pago de $35 USD por Zelle")
+                renew = st.form_submit_button("Activar / renovar 30 días", use_container_width=True)
+            if renew:
+                if not paid:
+                    st.error("Confirma el pago para activar o renovar el acceso.")
+                else:
+                    change_membership(email, activate=True, now=int(time.time()))
+                    st.session_state["membership_feedback"] = "Se agregaron 30 días de acceso."
+                    st.rerun()
+            if status == "Activo":
+                with st.form(f"revoke_{email}"):
+                    confirmed = st.checkbox("Confirmo que deseo revocar el acceso")
+                    revoke = st.form_submit_button("Revocar acceso", use_container_width=True)
+                if revoke:
+                    if not confirmed:
+                        st.error("Marca la confirmación para revocar el acceso.")
+                    else:
+                        change_membership(email, activate=False, now=int(time.time()))
+                        st.session_state["membership_feedback"] = "Acceso revocado."
+                        st.rerun()
+
+
+@st.fragment(run_every="5s")
+def show_member(email):
+    with database() as db:
+        row = db.execute("SELECT expires_at FROM memberships WHERE email = ?", (email,)).fetchone()
+    expiry = row[0] if row else None
+    status = membership_status(expiry, int(time.time()))
+    if status == "Activo":
+        st.success(f"Plan activo hasta {expiration_label(expiry)} (Miami).")
+        st.info("La conexión con Kalshi está pendiente.")
+    else:
+        st.info(f"Estado de acceso: {status}.")
+        show_payment_details()
+
+
 def show_portal():
     st.set_page_config(page_title="JC Alpha Edge", layout="centered")
     st.markdown(STYLE, unsafe_allow_html=True)
     st.markdown(f'<img class="alpha-logo" src="data:image/webp;base64,{EMBLEM}" alt="JC Alpha Edge">', unsafe_allow_html=True)
     email = st.session_state.get("portal_email")
     if email:
-        st.title("Administración" if email == ADMIN_EMAIL else "Mi cuenta")
         if email == ADMIN_EMAIL:
-            with database() as db:
-                members = db.execute("SELECT email FROM accounts ORDER BY email").fetchall()
-            st.write(f"Cuentas registradas: {len(members)}")
-            if members:
-                st.dataframe([{"Correo electrónico": member[0]} for member in members], hide_index=True)
+            show_admin()
         else:
-            st.info("Cuenta creada. La activación del plan y la conexión con Kalshi están pendientes.")
-            show_payment_details()
+            st.title("Mi cuenta")
+            show_member(email)
         if st.button("Cerrar sesión", use_container_width=True):
             del st.session_state["portal_email"]
             st.rerun()
