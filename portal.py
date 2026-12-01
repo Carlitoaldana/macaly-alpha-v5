@@ -11,11 +11,13 @@ import re
 import secrets
 import sqlite3
 import time
+import tempfile
 
 import streamlit as st
+from streamlit.components.v1 import declare_component
 
 ADMIN_EMAIL = os.getenv("PORTAL_ADMIN_EMAIL", "juancarlosaldana88@gmail.com").strip().casefold()
-DB_PATH = Path(os.getenv("PORTAL_DB", "data/portal.sqlite3"))
+DB_PATH = Path(os.getenv("PORTAL_DB", "data/portal.sqlite3").strip())
 PLAN_SECONDS = 30 * 24 * 60 * 60
 MIAMI = ZoneInfo("America/New_York")
 EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
@@ -33,9 +35,113 @@ def database():
             connection.execute("""CREATE TABLE IF NOT EXISTS memberships (
                 email TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
             )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS portal_sessions (
+                digest TEXT PRIMARY KEY, email TEXT NOT NULL,
+                expires_at INTEGER NOT NULL, admin_tag TEXT
+            )""")
             yield connection
     finally:
         connection.close()
+
+
+SESSION_SECONDS = 30 * 86400
+SESSION_BRIDGE = """<!doctype html><meta charset="utf-8"><script>
+const key = "jc-alpha-edge-session-v1";
+function send(type, data) {
+  parent.postMessage({isStreamlitMessage:true,type,...data}, location.origin);
+}
+window.addEventListener("message", event => {
+  if (event.source !== parent || event.origin !== location.origin ||
+      event.data.type !== "streamlit:render") return;
+  const {request, token} = event.data.args;
+  let saved = null;
+  try {
+    if (token === "") localStorage.removeItem(key);
+    else if (typeof token === "string") localStorage.setItem(key, token);
+    saved = localStorage.getItem(key);
+  } catch (_) {}
+  send("streamlit:setComponentValue", {
+    dataType:"json",value:{request,token:saved}
+  });
+});
+send("streamlit:componentReady", {apiVersion:1});
+send("streamlit:setFrameHeight", {height:0});
+</script>"""
+
+
+def browser_session(token=None):
+    directory = Path(tempfile.gettempdir()) / (
+        "jc-portal-session-" + hashlib.sha256(SESSION_BRIDGE.encode()).hexdigest()[:16]
+    )
+    directory.mkdir(exist_ok=True)
+    page = directory / "index.html"
+    if not page.exists():
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
+            output.write(SESSION_BRIDGE.encode())
+        os.replace(output.name, page)
+    component = declare_component("jc_portal_session", path=str(directory))
+    request = st.session_state.get("portal_browser_request", "read")
+    result = component(request=request, token=token, key="portal_browser_session", default=None)
+    if isinstance(result, dict) and result.get("request") == request:
+        return result
+    return None
+
+
+def session_digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def admin_session_tag(token):
+    password = os.getenv("PORTAL_ADMIN_PASSWORD", "")
+    return hmac.new(password.encode(), token.encode(), hashlib.sha256).hexdigest()
+
+
+def create_session(email):
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with database() as db:
+        db.execute("DELETE FROM portal_sessions WHERE expires_at <= ?", (now,))
+        db.execute("INSERT INTO portal_sessions VALUES (?, ?, ?, ?)", (
+            session_digest(token), email, now + SESSION_SECONDS,
+            admin_session_tag(token) if email == ADMIN_EMAIL else None,
+        ))
+    return token
+
+
+def session_email(token):
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        return None
+    with database() as db:
+        row = db.execute("""SELECT s.email, s.admin_tag FROM portal_sessions s
+            WHERE s.digest = ? AND s.expires_at > ?
+            AND (s.email = ? OR EXISTS (SELECT 1 FROM accounts WHERE email = s.email))""",
+            (session_digest(token), int(time.time()), ADMIN_EMAIL),
+        ).fetchone()
+    if row is None:
+        return None
+    email, tag = row
+    if email == ADMIN_EMAIL and (not tag or not hmac.compare_digest(tag, admin_session_tag(token))):
+        return None
+    return email
+
+
+def login(email):
+    token = create_session(email)
+    st.session_state["portal_token"] = token
+    st.session_state["portal_cookie_write"] = token
+    st.session_state["portal_browser_request"] = secrets.token_hex(12)
+    st.rerun()
+
+
+def logout():
+    token = st.session_state.pop("portal_token", None)
+    if token:
+        with database() as db:
+            db.execute("DELETE FROM portal_sessions WHERE digest = ?", (session_digest(token),))
+    clear_bot_view()
+    st.session_state["portal_cookie_write"] = ""
+    st.session_state["portal_browser_request"] = secrets.token_hex(12)
+    st.rerun()
 
 
 def password_hash(password, salt):
@@ -294,7 +400,13 @@ def render_member_bot(email):
 def show_portal():
     st.set_page_config(page_title="JC Alpha Edge", layout="centered")
     st.markdown(STYLE, unsafe_allow_html=True)
-    email = st.session_state.get("portal_email")
+    secret = st.session_state.get("portal_cookie_write")
+    browser = browser_session(secret)
+    if browser is not None:
+        if secret is None and "portal_token" not in st.session_state:
+            st.session_state["portal_token"] = browser.get("token")
+        st.session_state.pop("portal_cookie_write", None)
+    email = session_email(st.session_state.get("portal_token"))
     if email and email != ADMIN_EMAIL and render_member_bot(email):
         return
     st.markdown(f'<img class="alpha-logo" src="data:image/webp;base64,{EMBLEM}" alt="JC Alpha Edge">', unsafe_allow_html=True)
@@ -305,9 +417,7 @@ def show_portal():
             st.title("Mi cuenta")
             show_member(email)
         if st.button("Cerrar sesión", use_container_width=True):
-            clear_bot_view()
-            del st.session_state["portal_email"]
-            st.rerun()
+            logout()
         return
 
     signing_up = st.session_state.get("portal_signup", False)
@@ -323,12 +433,10 @@ def show_portal():
         if submitted:
             if signing_up:
                 if register(address, password):
-                    st.session_state["portal_email"] = address
-                    st.rerun()
+                    login(address)
                 st.error("No se pudo crear la cuenta. Revisa el correo y la contraseña.")
             elif authenticate(address, password):
-                st.session_state["portal_email"] = address
-                st.rerun()
+                login(address)
             else:
                 st.error("Correo o contraseña incorrectos.")
     if st.button("Volver a iniciar sesión" if signing_up else "Crear cuenta",
