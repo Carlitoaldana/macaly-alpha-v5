@@ -280,22 +280,27 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
 .alpha-payment .alpha-zelle {text-align:center;font-size:.9rem;line-height:1.4}
 .alpha-zelle strong {display:block;font-size:1.25rem;letter-spacing:.02em}
 .stApp .st-key-admin_navigation {
- box-sizing:border-box;width:min(100%, 760px);margin:.75rem auto;
- padding:.65rem clamp(.65rem, 3vw, 1rem);background:#0c1b30;
- border:1px solid #5c4d35;border-radius:15px;
+ box-sizing:border-box;width:min(100%,760px);margin:0 auto .35rem;
+ padding:.35rem clamp(.4rem,2vw,.8rem);background:#091426;
+ border-bottom:1px solid #33435d;
 }
-.st-key-admin_navigation [role="radiogroup"] {gap:.35rem;flex-wrap:wrap}
-.st-key-admin_navigation [role="radiogroup"] label {
- min-height:44px;padding:.25rem .6rem;margin:0;border:1px solid #344762;
- border-radius:9px;background:#101f35;box-sizing:border-box;
+.st-key-admin_navigation [data-testid="stHorizontalBlock"] {
+ display:flex;flex-wrap:nowrap;align-items:center;gap:.25rem;
 }
-.st-key-admin_navigation [role="radiogroup"] label:has(input:checked) {
- background:#30291d;border-color:#d5aa59;
+.st-key-admin_navigation [data-testid="stColumn"] {flex:1 1 0;min-width:0!important;width:auto!important}
+.st-key-admin_navigation [data-testid="stColumn"]:nth-child(2) {flex:1.7 1 0}
+.st-key-admin_navigation [data-testid="stColumn"]:last-child {flex:1.25 1 0}
+.stApp .st-key-admin_navigation button {
+ width:100%;min-height:44px;padding:.3rem .2rem;background:transparent;
+ border:1px solid transparent;border-radius:7px;color:#dce7f8;
 }
-.st-key-admin_navigation [role="radiogroup"] label p {color:#eef2fa !important;font-weight:600}
-.st-key-admin_navigation [role="radiogroup"] label:has(input:checked) p {color:#ffdc90 !important}
-.st-key-admin_navigation [role="radiogroup"] label:focus-within {outline:2px solid #e8b952}
-.stApp .st-key-admin_logout button {min-height:44px;border-color:#465873;font-size:.875rem}
+.stApp .st-key-admin_navigation button p {font-size:clamp(.72rem,2.7vw,.86rem);font-weight:650;color:inherit}
+.stApp .st-key-admin_navigation button[kind="primary"] {
+ color:#ffda88;background:#28241c;border-color:#a7834e;
+}
+.stApp .st-key-admin_navigation button:hover {border-color:#7a6647;color:#ffda88}
+.stApp .st-key-admin_navigation button:focus-visible {outline:2px solid #e8b952}
+.stApp .st-key-admin_logout button {color:#b9c9df;border-color:#344761}
 
 .st-key-member_account {max-width:410px;margin-inline:auto}
 .st-key-member_account h1 {font-size:clamp(1.6rem,6vw,2rem);padding:0}
@@ -455,14 +460,25 @@ def render_member_bot(email):
     return True
 
 
+def select_admin_view(view):
+    st.session_state["admin_view"] = view
+
+
 def show_admin_portal(email):
+    view = st.session_state.get("admin_view", "Mi bot")
     with st.container(key="admin_navigation"):
-        view = st.radio(
-            "Panel de administrador", ("Mi bot", "Administrar usuarios"),
-            horizontal=True, label_visibility="collapsed", key="admin_view",
-        )
-        if st.button("Cerrar sesión", key="admin_logout"):
-            logout()
+        bot_column, users_column, logout_column = st.columns((1, 1.7, 1.25))
+        with bot_column:
+            st.button("Mi bot", key="admin_bot_button",
+                      type="primary" if view == "Mi bot" else "secondary",
+                      on_click=select_admin_view, args=("Mi bot",))
+        with users_column:
+            st.button("Administrar usuarios", key="admin_users_button",
+                      type="primary" if view == "Administrar usuarios" else "secondary",
+                      on_click=select_admin_view, args=("Administrar usuarios",))
+        with logout_column:
+            if st.button("Cerrar sesión", key="admin_logout"):
+                logout()
     if view == "Mi bot":
         try:
             import alpha_bot
