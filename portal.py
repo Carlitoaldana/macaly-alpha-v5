@@ -139,6 +139,7 @@ def logout():
         with database() as db:
             db.execute("DELETE FROM portal_sessions WHERE digest = ?", (session_digest(token),))
     clear_bot_view()
+    st.session_state.pop("admin_view", None)
     st.session_state["portal_cookie_write"] = ""
     st.session_state["portal_browser_request"] = secrets.token_hex(12)
     st.rerun()
@@ -278,6 +279,23 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
  border-bottom:1px solid #8e713e;border-radius:0;background:transparent;flex-wrap:wrap}
 .alpha-payment .alpha-zelle {text-align:center;font-size:.9rem;line-height:1.4}
 .alpha-zelle strong {display:block;font-size:1.25rem;letter-spacing:.02em}
+.stApp .st-key-admin_navigation {
+ box-sizing:border-box;width:min(100%, 760px);margin:.75rem auto;
+ padding:.65rem clamp(.65rem, 3vw, 1rem);background:#0c1b30;
+ border:1px solid #5c4d35;border-radius:15px;
+}
+.st-key-admin_navigation [role="radiogroup"] {gap:.35rem;flex-wrap:wrap}
+.st-key-admin_navigation [role="radiogroup"] label {
+ min-height:44px;padding:.25rem .6rem;margin:0;border:1px solid #344762;
+ border-radius:9px;background:#101f35;box-sizing:border-box;
+}
+.st-key-admin_navigation [role="radiogroup"] label:has(input:checked) {
+ background:#30291d;border-color:#d5aa59;
+}
+.st-key-admin_navigation [role="radiogroup"] label p {color:#eef2fa !important;font-weight:600}
+.st-key-admin_navigation [role="radiogroup"] label:has(input:checked) p {color:#ffdc90 !important}
+.st-key-admin_navigation [role="radiogroup"] label:focus-within {outline:2px solid #e8b952}
+.stApp .st-key-admin_logout button {min-height:44px;border-color:#465873;font-size:.875rem}
 </style>
 """
 
@@ -397,6 +415,28 @@ def render_member_bot(email):
     return True
 
 
+def show_admin_portal(email):
+    with st.container(key="admin_navigation"):
+        view = st.radio(
+            "Panel de administrador", ("Mi bot", "Administrar usuarios"),
+            horizontal=True, label_visibility="collapsed", key="admin_view",
+        )
+        if st.button("Cerrar sesión", key="admin_logout"):
+            logout()
+    if view == "Mi bot":
+        try:
+            import alpha_bot
+        except ModuleNotFoundError as exc:
+            if exc.name != "alpha_bot":
+                raise
+            st.error("Falta el archivo alpha_bot.py en el despliegue.")
+            return
+        alpha_bot.streamlit_main(db_path=member_bot_path(email))
+    else:
+        show_admin()
+
+
+
 def show_portal():
     st.set_page_config(page_title="JC Alpha Edge", layout="centered")
     st.markdown(STYLE, unsafe_allow_html=True)
@@ -407,15 +447,15 @@ def show_portal():
             st.session_state["portal_token"] = browser.get("token")
         st.session_state.pop("portal_cookie_write", None)
     email = session_email(st.session_state.get("portal_token"))
-    if email and email != ADMIN_EMAIL and render_member_bot(email):
+    if email == ADMIN_EMAIL:
+        show_admin_portal(email)
+        return
+    if email and render_member_bot(email):
         return
     st.markdown(f'<img class="alpha-logo" src="data:image/webp;base64,{EMBLEM}" alt="JC Alpha Edge">', unsafe_allow_html=True)
     if email:
-        if email == ADMIN_EMAIL:
-            show_admin()
-        else:
-            st.title("Mi cuenta")
-            show_member(email)
+        st.title("Mi cuenta")
+        show_member(email)
         if st.button("Cerrar sesión", use_container_width=True):
             logout()
         return
