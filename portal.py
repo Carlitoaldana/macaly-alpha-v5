@@ -224,25 +224,65 @@ def show_admin():
                         st.rerun()
 
 
-@st.fragment(run_every="5s")
-def show_member(email):
+def membership_expiry(email):
     with database() as db:
         row = db.execute("SELECT expires_at FROM memberships WHERE email = ?", (email,)).fetchone()
-    expiry = row[0] if row else None
+    return row[0] if row else None
+
+
+def member_has_access(email):
+    try:
+        return membership_status(membership_expiry(email), int(time.time())) == "Activo"
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def member_bot_path(email):
+    member_id = hashlib.sha256(email.encode()).hexdigest()
+    return DB_PATH.resolve().parent / "bots" / member_id / "alpha.sqlite3"
+
+
+@st.fragment(run_every="5s")
+def show_member(email):
+    expiry = membership_expiry(email)
     status = membership_status(expiry, int(time.time()))
     if status == "Activo":
         st.success(f"Plan activo hasta {expiration_label(expiry)} (Miami).")
-        st.info("La conexión con Kalshi está pendiente.")
+        if st.button("Abrir mi bot", type="primary", use_container_width=True):
+            st.session_state["portal_bot_open"] = True
+            st.rerun()
     else:
         st.info(f"Estado de acceso: {status}.")
         show_payment_details()
 
 
+def clear_bot_view():
+    for key in ("portal_bot_open", "alpha_controller", "alpha_reply"):
+        st.session_state.pop(key, None)
+
+
+def render_member_bot(email):
+    if not st.session_state.get("portal_bot_open") or not member_has_access(email):
+        clear_bot_view()
+        return False
+    if st.button("Volver a mi cuenta"):
+        clear_bot_view()
+        st.rerun()
+    import alpha_bot
+    alpha_bot.streamlit_main(
+        db_path=member_bot_path(email),
+        access_allowed=lambda: member_has_access(email),
+    )
+    return True
+
+
 def show_portal():
     st.set_page_config(page_title="JC Alpha Edge", layout="centered")
     st.markdown(STYLE, unsafe_allow_html=True)
-    st.markdown(f'<img class="alpha-logo" src="data:image/webp;base64,{EMBLEM}" alt="JC Alpha Edge">', unsafe_allow_html=True)
     email = st.session_state.get("portal_email")
+    if email and email != ADMIN_EMAIL and render_member_bot(email):
+        return
+    st.markdown(f'<img class="alpha-logo" src="data:image/webp;base64,{EMBLEM}" alt="JC Alpha Edge">', unsafe_allow_html=True)
     if email:
         if email == ADMIN_EMAIL:
             show_admin()
@@ -250,6 +290,7 @@ def show_portal():
             st.title("Mi cuenta")
             show_member(email)
         if st.button("Cerrar sesión", use_container_width=True):
+            clear_bot_view()
             del st.session_state["portal_email"]
             st.rerun()
         return
