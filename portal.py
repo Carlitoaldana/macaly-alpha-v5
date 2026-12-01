@@ -154,6 +154,24 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
 .stApp [data-testid="stTextInput"] input::placeholder {
  color:#b1c1d6 !important;-webkit-text-fill-color:#b1c1d6 !important
 }
+
+.stApp :is(.st-key-login, .st-key-signup) {
+ max-width:390px;margin-inline:auto;width:100%;box-sizing:border-box;
+ padding:clamp(12px,4vw,18px);border-radius:15px;border-color:#e5b95f;
+}
+.stApp :is(.st-key-login, .st-key-signup) [data-testid="stVerticalBlock"] {gap:.55rem}
+.stApp :is(.st-key-login, .st-key-signup) h3 {font-size:1.35rem;text-align:center;padding:0 0 .3rem}
+.stApp :is(.st-key-login, .st-key-signup) input {font-size:16px;min-height:44px}
+.stApp :is(.st-key-login, .st-key-signup) [data-testid="stFormSubmitButton"] button {
+ min-height:44px;background:linear-gradient(105deg,#e3ac3d,#ffdb81,#d9a136);
+ color:#071124;font-weight:750;
+}
+.stApp .st-key-portal_account_switch button {min-height:44px;font-weight:700;border-radius:12px}
+.alpha-payment h2 {text-align:center}
+.alpha-payment .alpha-plan {padding:.55rem 0;border:0;border-top:1px solid #8e713e;
+ border-bottom:1px solid #8e713e;border-radius:0;background:transparent;flex-wrap:wrap}
+.alpha-payment .alpha-zelle {text-align:center;font-size:.9rem;line-height:1.4}
+.alpha-zelle strong {display:block;font-size:1.25rem;letter-spacing:.02em}
 </style>
 """
 
@@ -163,11 +181,8 @@ def show_payment_details():
         <section class="alpha-payment" aria-labelledby="alpha-payment-heading">
           <h2 id="alpha-payment-heading">Plan y activación</h2>
           <div class="alpha-plan"><span>Plan mensual</span><strong>$35 USD al mes</strong></div>
-          <p><strong>Pago únicamente por Zelle.</strong><br>
-             Número de Zelle: <strong>786-444-5206</strong></p>
-          <p>Después de crear tu cuenta y hacer el pago, avisa al administrador.
-             El acceso requiere confirmación del pago y aprobación manual.</p>
-          <p class="alpha-payment-footer">Portal privado · Activación manual</p>
+          <p class="alpha-zelle">Pago únicamente por Zelle<strong>786-488-5206</strong></p>
+          <p class="alpha-payment-footer">Activación manual tras confirmar el pago</p>
         </section>
         """,
         unsafe_allow_html=True,
@@ -316,7 +331,8 @@ def show_portal():
                 st.rerun()
             else:
                 st.error("Correo o contraseña incorrectos.")
-    if st.button("Volver a iniciar sesión" if signing_up else "Crear cuenta", use_container_width=True):
+    if st.button("Volver a iniciar sesión" if signing_up else "Crear cuenta",
+                 key="portal_account_switch", use_container_width=True):
         st.session_state["portal_signup"] = not signing_up
         st.rerun()
     show_payment_details()
