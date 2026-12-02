@@ -290,17 +290,23 @@ div[data-testid="stButton"] button {color:#fff3d5;background:#091a2e;border:1px 
 .st-key-admin_navigation [data-testid="stColumn"] {flex:1 1 0;min-width:0!important;width:auto!important}
 .st-key-admin_navigation [data-testid="stColumn"]:nth-child(2) {flex:1.7 1 0}
 .st-key-admin_navigation [data-testid="stColumn"]:last-child {flex:1.25 1 0}
+.stApp .st-key-admin_navigation :is([data-testid="stButton"], [data-testid="stElementContainer"]:has(button)) {
+ width:100%!important;
+}
 .stApp .st-key-admin_navigation button {
- width:100%;min-height:44px;padding:.3rem .2rem;background:transparent;
- border:1px solid transparent;border-radius:7px;color:#dce7f8;
+ width:100%;min-height:44px;padding:.3rem .25rem;
+ background:linear-gradient(#294c94,#142958);
+ border:1px solid #7790c8;border-radius:5px;color:#edf3ff;
 }
-.stApp .st-key-admin_navigation button p {font-size:clamp(.72rem,2.7vw,.86rem);font-weight:650;color:inherit}
+.stApp .st-key-admin_navigation button p {
+ font:700 clamp(.625rem,2.6vw,.6875rem)/1.2 Arial,sans-serif;
+ text-transform:uppercase;color:inherit;text-align:center;
+}
 .stApp .st-key-admin_navigation button[kind="primary"] {
- color:#ffda88;background:#28241c;border-color:#a7834e;
+ color:#efc864;border-color:#efc864;background:linear-gradient(100deg,#5a492a,#1e2540);
 }
-.stApp .st-key-admin_navigation button:hover {border-color:#7a6647;color:#ffda88}
-.stApp .st-key-admin_navigation button:focus-visible {outline:2px solid #e8b952}
-.stApp .st-key-admin_logout button {color:#b9c9df;border-color:#344761}
+.stApp .st-key-admin_navigation button:hover {filter:brightness(1.25)}
+.stApp .st-key-admin_navigation button:focus-visible {outline:2px solid #efc864;outline-offset:2px}
 
 .st-key-member_account {max-width:410px;margin-inline:auto}
 .st-key-member_account h1 {font-size:clamp(1.6rem,6vw,2rem);padding:0}
@@ -469,15 +475,15 @@ def show_admin_portal(email):
     with st.container(key="admin_navigation"):
         bot_column, users_column, logout_column = st.columns((1, 1.7, 1.25))
         with bot_column:
-            st.button("Mi bot", key="admin_bot_button",
+            st.button("Mi bot", key="admin_bot_button", use_container_width=True,
                       type="primary" if view == "Mi bot" else "secondary",
                       on_click=select_admin_view, args=("Mi bot",))
         with users_column:
-            st.button("Administrar usuarios", key="admin_users_button",
+            st.button("Administrar usuarios", key="admin_users_button", use_container_width=True,
                       type="primary" if view == "Administrar usuarios" else "secondary",
                       on_click=select_admin_view, args=("Administrar usuarios",))
         with logout_column:
-            if st.button("Cerrar sesión", key="admin_logout"):
+            if st.button("Cerrar sesión", key="admin_logout", use_container_width=True):
                 logout()
     if view == "Mi bot":
         try:
