@@ -2476,14 +2476,8 @@ def _portal_connect(root, client, cash):
                             order.get('order_id'), order.get('client_order_id'), order.get('ticker')
                         ) != tuple(previous_order):
                             raise ValueError('Kalshi no pudo verificar que la clave nueva tenga acceso al historial de esta cuenta.')
-                    else:
-                        # Without a known order, open exposure cannot be tied
-                        # reliably to the existing ledger.
-                        rows = client.pages('/portfolio/positions', 'market_positions')
-                        orders = client.pages('/portfolio/orders', 'orders', {'status':'resting'})
-                        if (linked.positions() or linked.pending_orders() or orders
-                                or any(float(row.get('position_fp', row.get('position', 0))) != 0 for row in rows)):
-                            raise ValueError('Hay posiciones u órdenes abiertas y falta una orden previa del bot para verificar la cuenta con la clave nueva.')
+                    elif linked.positions() or linked.pending_orders():
+                        raise ValueError('El bot tiene posiciones u órdenes pendientes registradas. Falta una orden previa para verificar la cuenta con esta clave.')
                 if created:
                     linked.access_allowed = getattr(root, 'access_allowed', None)
                     if not linked.kv('account_configured'):
@@ -3086,7 +3080,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 <div class="field">
 <label>Clave privada</label>
-<textarea id="privateKey" class="wide" style="max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
+<textarea id="privateKey" class="wide" style="-webkit-text-security:disc;max-width:360px;min-height:100px;background:#090f23;color:white;border:1px solid #a58d52;padding:9px" placeholder="Clave privada PEM de Kalshi" spellcheck="false" autocomplete="off"></textarea>
 </div>
 <p class="muted">Para reconectar tras reinicios, configura KALSHI_API_KEY (o KALSHI_API_KEY_ID) y KALSHI_PRIVATE_KEY en los secretos del servidor. No se requiere contraseña de ALPHA EDGE.</p>
 <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:15px"><button id="testApi" class="primary">CONECTAR</button></div><div class="notice"><span id="connectionNotice">Cuenta sin conectar.</span></div>
