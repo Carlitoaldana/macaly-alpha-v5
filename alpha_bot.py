@@ -605,8 +605,6 @@ def _level_decision_context(df, price, atr, seconds_left, target, mom3, rsi, rvo
             ctx["event"] += "_TARGET_UNREACHABLE"
     return ctx
 
-OPENING_TARGET_LEVEL_MIN_DISTANCE_USD = 20.0
-
 def _opening_level_gate(df, price, atr, rvol, target=None):
     """Opening protection based on the SAME previous 20 candles as the chart.
 
@@ -630,12 +628,6 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
     resistance_distance = abs(float(target) - resistance)
     near_support = support_distance <= width
     near_resistance = resistance_distance <= width
-    target_width = max(width, OPENING_TARGET_LEVEL_MIN_DISTANCE_USD)
-    first_signal_blocked = {}
-    if resistance_distance <= target_width and not (ctx["break_up"] and price > resistance):
-        first_signal_blocked["UP"] = "Target cerca de la resistencia · esperando ruptura alcista"
-    if support_distance <= target_width and not (ctx["break_down"] and price < support):
-        first_signal_blocked["DOWN"] = "Target cerca del soporte · esperando ruptura bajista"
     blocked = []
     if near_resistance and not ctx["break_up"]:
         blocked.append("UP")
@@ -648,7 +640,6 @@ def _opening_level_gate(df, price, atr, rvol, target=None):
     if abs(float(price)-support) <= width and not ctx["break_down"]:
         blocked.append("DOWN")
     result.update(blocked=list(dict.fromkeys(blocked)),
-                  first_signal_blocked=first_signal_blocked,
                   reason="OPENING_LEVEL_CAUTION" if blocked else "NONE",
                   support=support, resistance=resistance,
                   break_up=ctx["break_up"], break_down=ctx["break_down"])
@@ -695,13 +686,12 @@ def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
             markers.append({"time": int(candle.time.timestamp()), "direction": "DOWN"})
     return markers
 
-def _round_ut_direction(df, live_price, market):
+def _round_ut_direction(df, market, now):
     market = market or {}
     opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
     closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
     if not market.get("open_time") and not pd.isna(closed):
         opened = closed - pd.Timedelta(minutes=15)
-    now = pd.Timestamp.now(tz="UTC")
     if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
         return None
     bucket = now.floor("min")
@@ -709,11 +699,6 @@ def _round_ut_direction(df, live_price, market):
              .sort_values("time").drop_duplicates("time").reset_index(drop=True))
     if frame.empty:
         return None
-    idx = frame.index[-1]
-    if live_price is not None and frame.at[idx, "time"] == bucket:
-        frame.at[idx, "close"] = live_price
-        frame.at[idx, "high"] = max(frame.at[idx, "high"], live_price)
-        frame.at[idx, "low"] = min(frame.at[idx, "low"], live_price)
     markers = _chart_ut_markers(frame)
     if not markers:
         return None
@@ -913,21 +898,15 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     """One confirmation path for foreground and background. Neutral readings
     cancel pending candidates, never erase a confirmed active direction.
     """
-    # A candidate is not a confirmation when the available directional
-    # evidence contradicts it. Keep the active signal while reassessing.
-    if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
-        candidate = None
-    level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
-    level_wait = level_gate.get("first_signal_blocked", {}).get(candidate)
-    candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
-    # Opening-only veto. Once the round has a confirmed first direction,
-    # subsequent retention/reversal is governed by its separate checks.
-    if state.get("first_direction") not in ("UP", "DOWN"):
-        if level_wait:
-            state["opening_conflict"] = level_wait
+    if state.get("first_direction") in ("UP", "DOWN"):
+        if not _direction_consistent(candidate, signal, state.get("active_direction")):
             candidate = None
-        elif candidate in level_gate.get("blocked", ["UP", "DOWN"]):
-            candidate = None
+    else:
+        # UT confirms the direction and is separate from the two technical votes.
+        ut = (signal or {}).get("ut_direction")
+        support = sum(vote == ut for vote in _direction_evidence(signal).values())
+        candidate = ut if ut in ("UP", "DOWN") and support >= 2 else None
+        candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
 
     # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
     closed = seconds_left is not None and seconds_left <= 0
@@ -1279,14 +1258,35 @@ def _apply_ai_signal_gate(sig):
         sig["ai_gate_reason"] = f"Señal permitida; probabilidad estimada de acierto {p_win:.1%}"
     return sig
 
-def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
+def _with_live_candle(df, price, observed_at, now):
+    """Use a fresh BTC/USD observation for the current candle only."""
+    if price is None or observed_at is None:
+        return df
+    age = now.timestamp() - observed_at
+    bucket = now.floor("min")
+    if (not 0 <= age <= SIGNAL_CONFIRM_MAX_GAP
+            or pd.Timestamp(observed_at, unit="s", tz="UTC").floor("min") != bucket
+            or df.empty or df.iloc[-1]["time"] != bucket):
+        return df
+    frame = df.copy()
+    last = frame.index[-1]
+    frame.at[last, "close"] = price
+    frame.at[last, "high"] = max(frame.at[last, "high"], price)
+    frame.at[last, "low"] = min(frame.at[last, "low"], price)
+    return frame
+
+
+def _execution_signal(df, target, seconds_left, live_price, source, market=None):
     """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas + niveles + UT + filtro IA)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
+    now = pd.Timestamp.now(tz="UTC")
+    observed_at = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
+                   if live_price is not None else None)
+    analysis = _with_live_candle(df, live_price, observed_at, now)
+    ut_direction = _round_ut_direction(analysis, market, now)
+    sig = _signal_engine_without_trace(analysis, target, seconds_left, live_price, whale=None,
                                        ut_direction=ut_direction)
-    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
-    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
-                                if live_price is not None else None)
+    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION,
+               price_observed_at=observed_at)
     sig = _apply_ai_signal_gate(sig)
     try:
         _shadow_capture((market or {}).get("ticker"), sig, target, seconds_left)
@@ -1486,7 +1486,7 @@ class MarketData:
             raise ValueError('Velas atrasadas: esperando actualización.')
         remaining = engine.get_seconds_remaining(market)
         sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
-                                        market=market,ut_live_price=price if source=='COINBASE' else None)
+                                        market=market)
         return sig
 
     def book(self, ticker):
