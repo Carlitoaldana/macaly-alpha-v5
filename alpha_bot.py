@@ -1905,6 +1905,9 @@ class Bot:
 class KalshiAPIError(ValueError):
     def __init__(self, code, where='', detail=''):
         self.code=code
+        if code in (401, 403):
+            super().__init__(f'Kalshi rechazó la autenticación o los permisos (HTTP {code}). Revisa el API Key ID y su clave privada de producción.')
+            return
         extra=(' ['+where+']' if where else '')+((' '+detail) if detail else '')
         super().__init__('Kalshi limita las consultas (HTTP 429). Se esperará antes de reintentar; no necesitas generar otra clave por este error.' if code==429 else f'Kalshi respondió HTTP {code}{extra}. Revisa permisos, entorno y disponibilidad de la API.')
 
@@ -2026,6 +2029,7 @@ class KalshiOrderBookStream:
     def __init__(self, account, stop_event):
         self.account = account
         self.stop_event = stop_event
+        self.retired = threading.Event()
         self.lock = threading.Lock()
         self.ticker = None
         self.thread = None
@@ -2053,7 +2057,7 @@ class KalshiOrderBookStream:
         from websockets.exceptions import WebSocketException
 
         delay = 1
-        while not self.stop_event.is_set():
+        while not self.stop_event.is_set() and not self.retired.is_set():
             with self.lock:
                 ticker = self.ticker
             try:
@@ -2073,7 +2077,7 @@ class KalshiOrderBookStream:
                     self.book = None
                     same_market = self.ticker == ticker
                 if same_market:
-                    self.stop_event.wait(delay)
+                    self.retired.wait(delay)
                     delay = min(30, delay * 2)
             finally:
                 with self.lock:
@@ -2084,7 +2088,7 @@ class KalshiOrderBookStream:
         last_seq = None
         sid = None
         started = time.monotonic()
-        while not self.stop_event.is_set():
+        while not self.stop_event.is_set() and not self.retired.is_set():
             with self.lock:
                 if self.ticker != ticker:
                     return
@@ -2176,6 +2180,8 @@ class AccountMarketData(MarketData):
 class ConnectedBot(Bot):
     """Separate account ledger. Only confirmed exchange fills create/close trades."""
     def __init__(self,db_path,account):
+        self.credentials_lock = threading.RLock()
+        self.auth_error = None
         self.account=account;self.account_cash=account.balance();self.balance_at=time.monotonic()
         super().__init__(db_path,AccountMarketData(account))
         self.feed.stream = KalshiOrderBookStream(account, self.stop_event)
@@ -2194,13 +2200,18 @@ class ConnectedBot(Bot):
     def save_settings(self,raw):
         if self.pending_orders():raise ValueError('Primero se debe confirmar la orden pendiente de Kalshi.')
         super().save_settings(raw)
-    def command(self,name):
-        if name=='start':
-            self.reconcile_orders()
-            if self.pending_orders():raise ValueError('Hay una orden sin confirmar. El bot la comprobará automáticamente antes de iniciar.')
-            self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-            if self.account_cash<=0:raise ValueError('La cuenta seleccionada no tiene saldo disponible.')
-        super().command(name)
+    def command(self, name):
+        with self.credentials_lock, self.lock:
+            if name == 'start':
+                self.reconcile_orders()
+                if self.pending_orders():
+                    raise ValueError('Hay una orden sin confirmar. El bot la comprobará antes de iniciar.')
+                self.account_cash = self.account.balance()
+                self.balance_at = time.monotonic()
+                self.auth_error = None
+                if self.account_cash <= 0:
+                    raise ValueError('Kalshi confirmó un saldo disponible de $0.00.')
+            super().command(name)
     def _position_check(self,ticker,expected):
         rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
         actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
@@ -2367,6 +2378,18 @@ class ConnectedBot(Bot):
         limit=max(.01,min(99.99,math.floor(price*100)/100))
         self._intent('sell',p['side'],p['ticker'],p['quantity'],limit,{'trade_id':p['id'],'reason':reason})
     def step(self):
+        with self.credentials_lock:
+            try:
+                self._step_connected()
+            except KalshiAPIError as exc:
+                if exc.code in (401, 403):
+                    with self.lock:
+                        self.running = False
+                        self.auth_error = str(exc)
+                        self.pause_reason = self.auth_error
+                raise
+
+    def _step_connected(self):
         with self.lock:
             access_allowed = getattr(self, 'access_allowed', None)
             if self.running and access_allowed is not None and not access_allowed():
@@ -2379,6 +2402,7 @@ class ConnectedBot(Bot):
                     raise
             try:
                 self.account_cash=self.account.balance();self.balance_at=time.monotonic()
+                self.auth_error = None
             except KalshiAPIError as exc:
                 if exc.code != 429:
                     raise
@@ -2388,18 +2412,136 @@ class ConnectedBot(Bot):
         if self.pending_orders():result['message']='Orden de Kalshi pendiente de confirmar; no se enviará otra hasta resolverla.'
         result.update(mode='REAL',
                       execution_mode=self.account.environment,pending_orders=len(self.pending_orders()),
-                      account_balance=self.account_cash,account_balance_age=max(0,time.monotonic()-self.balance_at))
+                      account_balance=None if self.auth_error else self.account_cash,account_balance_age=max(0,time.monotonic()-self.balance_at))
         return result
 
+
+
+def _portal_connect(root, client, cash):
+    """Keep the authenticated portal member's ledger when their key changes."""
+    with root.lock:
+        registry = getattr(root, 'connected_accounts', {})
+        root.connected_accounts = registry
+        base = Path(root.db.execute('PRAGMA database_list').fetchone()[2])
+        saved = root.kv('portal_kalshi_ledger')
+        exact = base.with_name(base.stem + '.kalshi-' + client.identity + '.sqlite3')
+        if saved:
+            if Path(saved).name != saved or not saved.startswith(base.stem + '.kalshi-') or not saved.endswith('.sqlite3'):
+                raise ValueError('El historial de Kalshi asignado al usuario es inválido.')
+            path = base.with_name(saved)
+            if not path.is_file():
+                raise ValueError('No se encontró el historial asignado. Comprueba el volumen del portal.')
+        else:
+            existing = sorted(base.parent.glob(base.stem + '.kalshi-*.sqlite3'))
+            if not exact.exists() and len(existing) > 1:
+                raise ValueError('Hay varios historiales anteriores. Conecta primero con la clave de uno de ellos para seleccionar su historial.')
+            path = exact if exact.exists() or not existing else existing[0]
+
+        current = getattr(root, 'portal_connection', None)
+        if current is None and registry:
+            current = next((bot for bot in registry.values()
+                            if Path(bot.db.execute('PRAGMA database_list').fetchone()[2]) == path), None)
+            if current is None or len(registry) > 1:
+                raise ValueError('Hay conexiones anteriores en memoria. Reinicia el servicio antes de cambiar la clave.')
+        old_id = current.account.identity if current else root.kv('portal_kalshi_key')
+        if old_id is None:
+            old_id = path.stem.rsplit('.kalshi-', 1)[-1]
+
+        locks = root.portal_account_locks
+        locks.mkdir(parents=True, exist_ok=True)
+        new_lock = None
+        if current is None or old_id != client.identity:
+            new_lock = _lock_kalshi_file(locks / (client.identity + '.lock'))
+        created = current is None
+        linked = current
+        try:
+            if created:
+                linked = ConnectedBot(path, client)
+            with linked.credentials_lock, linked.lock:
+                if linked.running or (old_id != client.identity and (linked.pending_orders() or linked.positions())):
+                    raise ValueError('Pausa las entradas. Para cambiar el ID de clave, primero resuelve las órdenes y posiciones registradas.')
+                if old_id != client.identity:
+                    # Check a known exchange order when this ledger has one. A new
+                    # key must be able to read it before it can inherit the ledger.
+                    previous_order = linked.db.execute(
+                        'SELECT order_id FROM account_orders WHERE order_id IS NOT NULL ORDER BY rowid DESC LIMIT 1'
+                    ).fetchone()
+                    if previous_order:
+                        try:
+                            client.order({'order_id': previous_order[0]})
+                        except KalshiAPIError as exc:
+                            if exc.code != 404:
+                                raise
+                            raise ValueError('La clave nueva no puede verificar la última orden del historial en Kalshi.') from None
+                    rows = client.pages('/portfolio/positions', 'market_positions')
+                    orders = client.pages('/portfolio/orders', 'orders', {'status':'resting'})
+                    if orders or any(float(row.get('position_fp', row.get('position', 0))) != 0 for row in rows):
+                        raise ValueError('La cuenta de Kalshi debe estar sin posiciones ni órdenes abiertas para cambiar el ID de clave.')
+                if created:
+                    linked.access_allowed = getattr(root, 'access_allowed', None)
+                    if not linked.kv('account_configured'):
+                        linked.settings = dict(root.settings)
+                        linked.put('settings', linked.settings)
+                        linked.put('account_configured', True)
+                        linked.db.commit()
+                with root.db:
+                    for name, value in (('portal_kalshi_ledger', path.name), ('portal_kalshi_key', client.identity)):
+                        root.db.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (name, dumps(value)))
+                if not created:
+                    linked.feed.stream.retired.set()
+                    linked.account = client
+                    linked.feed = AccountMarketData(client)
+                    linked.feed.stream = KalshiOrderBookStream(client, linked.stop_event)
+                linked.account_cash = cash
+                linked.balance_at = time.monotonic()
+                linked.auth_error = None
+                if new_lock:
+                    previous_lock = getattr(linked, '_process_lock', None)
+                    linked._process_lock = new_lock
+                    new_lock = None
+                    if previous_lock:
+                        previous_lock.close()
+                registry.clear()
+                registry[client.identity] = linked
+                root.portal_connection = linked
+                if created:
+                    linked.start_worker()
+            return linked
+        except Exception:
+            if created and linked is not None and getattr(root, "portal_connection", None) is not linked:
+                linked.db.close()
+            raise
+        finally:
+            if new_lock:
+                new_lock.close()
+
+
+def _lock_kalshi_file(path):
+    held = open(path, 'a+')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            held.write('0')
+            held.flush()
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        held.close()
+        raise ValueError('Esta clave de Kalshi ya está en uso en otra conexión.') from None
+    return held
 
 
 def _connect_kalshi(controller,payload):
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
         raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
     controller.connection_stage='validar el modo y el estado del bot'
-    if isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
+    portal = getattr(controller.connection_root, 'portal_account_locks', None) is not None
+    if not portal and isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
         raise ValueError('Pausa las entradas y espera a no tener posiciones antes de reconectar la cuenta.')
-    if isinstance(controller.bot,ConnectedBot) and controller.bot.pending_orders():raise ValueError('Hay órdenes pendientes; espera a la comprobación automática.')
+    if not portal and isinstance(controller.bot,ConnectedBot) and controller.bot.pending_orders():raise ValueError('Hay órdenes pendientes; espera a la comprobación automática.')
     env=payload.get('environment')
     if env!='live' or payload.get('accept_real') is not True:raise ValueError('Marca la casilla de cuenta real para conectar ese entorno.')
     controller.connection_stage='cargar las dependencias y la clave privada'
@@ -2410,6 +2552,10 @@ def _connect_kalshi(controller,payload):
     except KalshiAPIError as exc:
         if exc.code==429:controller.connect_retry_at=client.retry_at
         raise
+    if portal:
+        controller.bot = _portal_connect(controller.connection_root, client, cash)
+        return {'message': f'Claves validadas en Kalshi y conexión actualizada en el servidor · saldo ${cash:.2f}.',
+                'verified_at': stamp(), 'environment': env, 'balance': cash}
     if isinstance(controller.bot,ConnectedBot) and controller.bot.account.identity!=client.identity:
         raise ValueError('Esta sesión ya administra otra cuenta REAL.')
     root=getattr(controller,'connection_root',controller.bot)
@@ -2992,9 +3138,11 @@ form.onsubmit=e=>{
 };
 $('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
 try {
+  if(!current?.portal_connection){
   const saved=localStorage.getItem(kalshiBrowserKey);
   browser_token=/^[0-9a-f]{64}$/.test(saved||'')?saved:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
   localStorage.setItem(kalshiBrowserKey,browser_token);
+  }
 } catch {
   browser_token=undefined;
   browserNotice='Este navegador bloqueó guardar la conexión.';
@@ -3261,7 +3409,7 @@ function setBrowserNotice(message){
   setText($('#connectionNotice'),message);
 }
 function restoreKalshiConnection(snapshot){
-  if(restoreAttempted||!snapshot||snapshot.execution_mode==='live'||pending)return;
+  if(restoreAttempted||!snapshot||snapshot.portal_connection||snapshot.execution_mode==='live'||pending)return;
   restoreAttempted=true;
   try {
     const token=localStorage.getItem(kalshiBrowserKey);
@@ -3273,6 +3421,7 @@ function restoreKalshiConnection(snapshot){
 }
 window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
   $('#privateKey').value='';
+  $('#apiKey').value='';
   if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
 }if(reply?.kind==='restore_connection'){
   setBrowserNotice(reply.message);
@@ -3294,6 +3443,8 @@ class Controller:
         self.seen={}
         self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
     def restore_browser_connection(self, token):
+        if getattr(self.connection_root, 'portal_account_locks', None) is not None:
+            raise ValueError('La conexión del portal se recupera con tu sesión privada.')
         if not isinstance(token,str) or len(token) not in (43,64) or not token.isascii():
             raise ValueError('Conecta Kalshi de nuevo.')
         digest=hashlib.sha256(token.encode()).hexdigest()
@@ -3338,7 +3489,7 @@ class Controller:
                 self.auto_disabled=False
                 self.connection=_connect_kalshi(self,payload)
                 token=payload.get('browser_token')
-                valid_token=isinstance(token,str) and len(token)==64 and all(c in '0123456789abcdef' for c in token)
+                valid_token=getattr(self.connection_root,'portal_account_locks',None) is None and isinstance(token,str) and len(token)==64 and all(c in '0123456789abcdef' for c in token)
                 if valid_token:
                     with self.connection_root.lock:
                         self.bot.browser_token_hash=hashlib.sha256(token.encode()).hexdigest()
@@ -3387,7 +3538,10 @@ class Controller:
         result=self.bot.view()
         with self.bot.lock:
             result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
+        result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
         result['connection']=self.connection.copy()
+        if getattr(self.bot, 'auth_error', None):
+            result['connection'].update(message=self.bot.auth_error, state='error')
         result['mode']='REAL'
         if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
@@ -3462,6 +3616,11 @@ def _refresh_runtime_bot(root):
                 linked.__class__=ConnectedBot
                 linked.account.__class__=KalshiAccount
                 linked.feed.__class__=AccountMarketData
+                if not hasattr(linked, 'credentials_lock'):
+                    linked.credentials_lock = threading.RLock()
+                    linked.auth_error = None
+                if linked.feed.stream and not hasattr(linked.feed.stream, 'retired'):
+                    linked.feed.stream.retired = threading.Event()
     root.start_worker()
     return root
 
@@ -3536,7 +3695,7 @@ def _shared_runtime_bot(db_path=None):
         return bot
 
 
-def streamlit_main(*, db_path=None, access_allowed=None):
+def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     import streamlit as st
     import streamlit.components.v1 as components
     import tempfile
@@ -3557,8 +3716,17 @@ def streamlit_main(*, db_path=None, access_allowed=None):
         st.session_state.alpha_controller=controller
         st.session_state.alpha_reply=None
     controller.__class__=Controller
+    if db_path is not None and controller.bot is bot:
+        with bot.lock:
+            linked = getattr(bot, 'portal_connection', None)
+            if linked is None:
+                accounts = list(getattr(bot, 'connected_accounts', {}).values())
+                linked = accounts[0] if len(accounts) == 1 else None
+            if linked is not None and not linked.stop_event.is_set():
+                controller.bot = linked
+                controller.connection = {'message':'Conexión de Kalshi recuperada para tu usuario.', 'environment':'live'}
     # Leer las credenciales guardadas al iniciar; ALPHA EDGE no requiere contraseña.
-    credentials = ('', '') if db_path is not None else _saved_kalshi_credentials(st.secrets)
+    credentials = None if db_path is not None else _saved_kalshi_credentials(st.secrets)
     digest=hashlib.sha256(_TERMINAL_HTML.encode()).hexdigest()[:16]
     directory=Path(tempfile.gettempdir())/('alpha_terminal_'+digest)
     directory.mkdir(parents=True,exist_ok=True)
@@ -3568,7 +3736,8 @@ def streamlit_main(*, db_path=None, access_allowed=None):
 
     @st.fragment(run_every=2)
     def live_terminal():
-        if access_allowed is not None and not access_allowed():
+        if ((session_allowed is not None and not session_allowed())
+                or (access_allowed is not None and not access_allowed())):
             st.session_state.pop('portal_bot_open', None)
             st.rerun()
         if credentials is not None:
@@ -3577,7 +3746,8 @@ def streamlit_main(*, db_path=None, access_allowed=None):
         if isinstance(event,dict) and event.get('action')=='ack':
             st.session_state.alpha_reply=None
         elif isinstance(event,dict) and event.get('id') not in controller.seen:
-            if access_allowed is not None and not access_allowed():
+            if ((session_allowed is not None and not session_allowed())
+                    or (access_allowed is not None and not access_allowed())):
                 st.session_state.pop('portal_bot_open', None)
                 st.rerun()
             reply=controller.handle(event)
