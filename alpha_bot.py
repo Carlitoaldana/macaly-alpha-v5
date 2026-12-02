@@ -2458,25 +2458,32 @@ def _portal_connect(root, client, cash):
             if created:
                 linked = ConnectedBot(path, client)
             with linked.credentials_lock, linked.lock:
-                if linked.running or (old_id != client.identity and (linked.pending_orders() or linked.positions())):
-                    raise ValueError('Pausa las entradas. Para cambiar el ID de clave, primero resuelve las órdenes y posiciones registradas.')
+                if linked.running:
+                    raise ValueError('Pulsa PAUSAR antes de renovar la clave. Las posiciones pueden seguir abiertas.')
                 if old_id != client.identity:
-                    # Check a known exchange order when this ledger has one. A new
-                    # key must be able to read it before it can inherit the ledger.
                     previous_order = linked.db.execute(
-                        'SELECT order_id FROM account_orders WHERE order_id IS NOT NULL ORDER BY rowid DESC LIMIT 1'
+                        'SELECT order_id, client_id, ticker FROM account_orders '
+                        'WHERE order_id IS NOT NULL ORDER BY rowid DESC LIMIT 1'
                     ).fetchone()
                     if previous_order:
                         try:
-                            client.order({'order_id': previous_order[0]})
+                            order = client.order({'order_id': previous_order[0]})
                         except KalshiAPIError as exc:
                             if exc.code != 404:
                                 raise
-                            raise ValueError('La clave nueva no puede verificar la última orden del historial en Kalshi.') from None
-                    rows = client.pages('/portfolio/positions', 'market_positions')
-                    orders = client.pages('/portfolio/orders', 'orders', {'status':'resting'})
-                    if orders or any(float(row.get('position_fp', row.get('position', 0))) != 0 for row in rows):
-                        raise ValueError('La cuenta de Kalshi debe estar sin posiciones ni órdenes abiertas para cambiar el ID de clave.')
+                            order = None
+                        if not isinstance(order, dict) or (
+                            order.get('order_id'), order.get('client_order_id'), order.get('ticker')
+                        ) != tuple(previous_order):
+                            raise ValueError('Kalshi no pudo verificar que la clave nueva tenga acceso al historial de esta cuenta.')
+                    else:
+                        # Without a known order, open exposure cannot be tied
+                        # reliably to the existing ledger.
+                        rows = client.pages('/portfolio/positions', 'market_positions')
+                        orders = client.pages('/portfolio/orders', 'orders', {'status':'resting'})
+                        if (linked.positions() or linked.pending_orders() or orders
+                                or any(float(row.get('position_fp', row.get('position', 0))) != 0 for row in rows)):
+                            raise ValueError('Hay posiciones u órdenes abiertas y falta una orden previa del bot para verificar la cuenta con la clave nueva.')
                 if created:
                     linked.access_allowed = getattr(root, 'access_allowed', None)
                     if not linked.kv('account_configured'):
