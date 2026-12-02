@@ -462,6 +462,7 @@ def render_member_bot(email):
     alpha_bot.streamlit_main(
         db_path=member_bot_path(email),
         access_allowed=lambda: member_has_access(email),
+        session_allowed=lambda: session_email(st.session_state.get("portal_token")) == email,
     )
     return True
 
@@ -493,7 +494,10 @@ def show_admin_portal(email):
                 raise
             st.error("Falta el archivo alpha_bot.py en el despliegue.")
             return
-        alpha_bot.streamlit_main(db_path=member_bot_path(email))
+        alpha_bot.streamlit_main(
+            db_path=member_bot_path(email),
+            session_allowed=lambda: session_email(st.session_state.get("portal_token")) == email,
+        )
     else:
         with st.container(key="admin_members"):
             show_admin()
