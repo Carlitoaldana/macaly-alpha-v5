@@ -1,6 +1,10 @@
 """Portal de JC Alpha Edge. Ejecutar con streamlit run portal.py."""
 import hashlib
 import hmac
+import http.client
+import json
+import logging
+import threading
 import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -38,6 +42,12 @@ def database():
             connection.execute("""CREATE TABLE IF NOT EXISTS portal_sessions (
                 digest TEXT PRIMARY KEY, email TEXT NOT NULL,
                 expires_at INTEGER NOT NULL, admin_tag TEXT
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS password_resets (
+                digest TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, expires_at INTEGER NOT NULL
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS password_reset_requests (
+                email_digest TEXT NOT NULL, requested_at INTEGER NOT NULL
             )""")
             yield connection
     finally:
@@ -504,6 +514,136 @@ def show_admin_portal(email):
 
 
 
+RESET_SECONDS = 30 * 60
+RESET_ORIGIN = "https://cooperative-empathy-production-05ce6431.up.railway.app"
+RESET_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def send_reset_email(email, token, api_key, sender):
+    link = f"{RESET_ORIGIN}/?recuperar={token}"
+    body = json.dumps({
+        "from": sender, "to": [email], "subject": "Recupera tu contraseña de JC Alpha Edge",
+        "text": f"Abre este enlace en los próximos 30 minutos para cambiar tu contraseña:\n\n{link}\n\n"
+                "Si no solicitaste este cambio, puedes ignorar el mensaje.",
+    }).encode()
+    connection = http.client.HTTPSConnection("api.resend.com", timeout=10)
+    try:
+        connection.request("POST", "/emails", body, {
+            "Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+        })
+        if not 200 <= connection.getresponse().status < 300:
+            raise OSError("El proveedor rechazó el envío de recuperación.")
+    finally:
+        connection.close()
+
+
+def deliver_reset_email(email, token, api_key, sender):
+    try:
+        send_reset_email(email, token, api_key, sender)
+    except (OSError, ValueError, http.client.HTTPException):
+        logging.getLogger(__name__).warning("Falló el envío de un correo de recuperación.")
+
+
+def request_password_reset(email, api_key, sender):
+    if len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
+        return
+    now = int(time.time())
+    email_digest = session_digest(email)
+    token = secrets.token_urlsafe(32)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM password_reset_requests WHERE requested_at <= ?", (now - 3600,))
+        db.execute("DELETE FROM password_resets WHERE expires_at <= ?", (now,))
+        count, last = db.execute(
+            "SELECT COUNT(*), MAX(requested_at) FROM password_reset_requests WHERE email_digest = ?",
+            (email_digest,),
+        ).fetchone()
+        if count >= 3 or (last is not None and last > now - 60):
+            return
+        db.execute("INSERT INTO password_reset_requests VALUES (?, ?)", (email_digest, now))
+        account = db.execute("SELECT email FROM accounts WHERE email = ?", (email,)).fetchone()
+        if account is None or email == ADMIN_EMAIL:
+            return
+        db.execute("DELETE FROM password_resets WHERE email = ?", (email,))
+        db.execute("INSERT INTO password_resets VALUES (?, ?, ?)",
+                   (session_digest(token), email, now + RESET_SECONDS))
+    threading.Thread(target=deliver_reset_email, args=(email, token, api_key, sender), daemon=True).start()
+
+
+def reset_password(token, password):
+    if not RESET_TOKEN.fullmatch(token) or not 12 <= len(password) <= 256:
+        return False
+    digest = session_digest(token)
+    with database() as db:
+        reset = db.execute("SELECT email FROM password_resets WHERE digest = ? AND expires_at > ?",
+                           (digest, int(time.time()))).fetchone()
+    if reset is None or reset[0] == ADMIN_EMAIL:
+        return False
+    email = reset[0]
+    salt = secrets.token_bytes(16)
+    hashed = password_hash(password, salt)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        consumed = db.execute("DELETE FROM password_resets WHERE digest = ? AND expires_at > ?",
+                              (digest, int(time.time())))
+        if consumed.rowcount != 1:
+            return False
+        changed = db.execute("UPDATE accounts SET salt = ?, password_hash = ? WHERE email = ?",
+                             (salt, hashed, email))
+        if changed.rowcount != 1:
+            return False
+        db.execute("DELETE FROM portal_sessions WHERE email = ?", (email,))
+    return True
+
+
+def show_password_recovery():
+    if "recuperar" in st.query_params:
+        st.session_state["portal_reset_token"] = st.query_params["recuperar"]
+        del st.query_params["recuperar"]
+    token = st.session_state.get("portal_reset_token")
+    if token is None and not st.session_state.get("portal_forgot"):
+        return False
+    if token is not None:
+        with st.form("password_reset", clear_on_submit=True):
+            st.subheader("Crear nueva contraseña")
+            password = st.text_input("Nueva contraseña", type="password", max_chars=256)
+            confirmation = st.text_input("Repite la contraseña", type="password", max_chars=256)
+            st.caption("Usa al menos 12 caracteres.")
+            submitted = st.form_submit_button("Guardar contraseña", type="primary", use_container_width=True)
+        if submitted:
+            if password != confirmation or len(password) < 12:
+                st.error("Las contraseñas deben coincidir y tener al menos 12 caracteres.")
+            elif reset_password(token, password):
+                st.session_state.pop("portal_reset_token", None)
+                st.session_state.pop("portal_forgot", None)
+                st.session_state["portal_reset_done"] = True
+                logout()
+            else:
+                st.error("El enlace venció o ya se usó. Solicita otro.")
+        if st.button("Solicitar otro enlace"):
+            st.session_state.pop("portal_reset_token", None)
+            st.session_state["portal_forgot"] = True
+            st.rerun()
+    else:
+        api_key = os.getenv("RESEND_API_KEY", "").strip()
+        sender = os.getenv("PORTAL_RESET_FROM", "").strip()
+        if api_key and sender:
+            with st.form("password_recovery", clear_on_submit=True):
+                st.subheader("Recuperar contraseña")
+                address = st.text_input("Correo electrónico", max_chars=254).strip().casefold()
+                submitted = st.form_submit_button("Enviar enlace", type="primary", use_container_width=True)
+            if submitted:
+                request_password_reset(address, api_key, sender)
+                st.info("Si el correo corresponde a una cuenta, recibirás un enlace. Revisa también el correo no deseado.")
+        else:
+            st.info("El envío de correos de recuperación aún no está configurado.")
+    if st.button("Volver al inicio de sesión"):
+        st.session_state.pop("portal_reset_token", None)
+        st.session_state.pop("portal_forgot", None)
+        st.rerun()
+    return True
+
+
 def show_portal():
     st.set_page_config(page_title="JC Alpha Edge", layout="centered")
     st.markdown(STYLE, unsafe_allow_html=True)
@@ -513,6 +653,8 @@ def show_portal():
         if secret is None and "portal_token" not in st.session_state:
             st.session_state["portal_token"] = browser.get("token")
         st.session_state.pop("portal_cookie_write", None)
+    if show_password_recovery():
+        return
     email = session_email(st.session_state.get("portal_token"))
     if email == ADMIN_EMAIL:
         show_admin_portal(email)
@@ -528,6 +670,8 @@ def show_portal():
                 logout()
         return
 
+    if st.session_state.pop("portal_reset_done", False):
+        st.success("Contraseña guardada correctamente. Ya puedes iniciar sesión.")
     signing_up = st.session_state.get("portal_signup", False)
     with st.form("signup" if signing_up else "login", clear_on_submit=True):
         st.subheader("Crear cuenta" if signing_up else "Iniciar sesión")
@@ -547,6 +691,9 @@ def show_portal():
                 login(address)
             else:
                 st.error("Correo o contraseña incorrectos.")
+    if not signing_up and st.button("Olvidé mi contraseña", use_container_width=True):
+        st.session_state["portal_forgot"] = True
+        st.rerun()
     if st.button("Volver a iniciar sesión" if signing_up else "Crear cuenta",
                  key="portal_account_switch", use_container_width=True):
         st.session_state["portal_signup"] = not signing_up
