@@ -34,7 +34,7 @@ from urllib.parse import quote
 from datetime import datetime, timezone
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
-SIGNAL_CONFIRM_READINGS = 2
+SIGNAL_CONFIRM_READINGS = 1
 SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
@@ -757,35 +757,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
-    # One coherent structure evaluation, shared by all official entry routes.
-    # PRESEÑAL is computed separately and is not modified.
-    structure = _structure_context(df, price, atr, rvol)
-    levels = _level_decision_context(
-        df, price, atr, seconds_left, target, mom3, rsi1, rvol, whale)
-    structure["level_decision"] = levels
-    if levels["veto"] in ("UP", "DOWN"):
-        eligible[levels["veto"]] = []
-    if levels["reversal"] in ("UP", "DOWN"):
-        side = levels["reversal"]
-        opposite = "DOWN" if side == "UP" else "UP"
-        if not eligible[opposite]:
-            eligible[side].append({
-                "name": "RECHAZO ESTRUCTURAL CONFIRMADO",
-                "checks": [("Nivel probado previamente", True),
-                           ("Rechazo y presión actual", True),
-                           ("Tiempo y distancia al target compatibles", True)],
-                "met": 3, "total": 3, "complete": True})
-    # Preserve chart-level protection; confirmed breakouts may pass it.
-    if structure["up_blocked"] and levels["breakout"] != "UP":
-        eligible["UP"] = []
-    if structure["down_blocked"] and levels["breakout"] != "DOWN":
-        eligible["DOWN"] = []
-    # Mandatory boundary gate on the OFFICIAL entry candidate, independent
-    # of route scoring or EMA momentum. Presignal is untouched.
-    opening_levels = _opening_level_gate(df, price, atr, rvol, target)
-    structure["opening_level_gate"] = opening_levels
-    for blocked_side in opening_levels["blocked"]:
-        eligible[blocked_side] = []
+    # Support/resistance is not used to authorize or veto signals.
+    structure = {}
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
     selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
@@ -917,17 +890,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     # evidence contradicts it. Keep the active signal while reassessing.
     if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
-    level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
-    level_wait = level_gate.get("first_signal_blocked", {}).get(candidate)
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
-    # Opening-only veto. Once the round has a confirmed first direction,
-    # subsequent retention/reversal is governed by its separate checks.
-    if state.get("first_direction") not in ("UP", "DOWN"):
-        if level_wait:
-            state["opening_conflict"] = level_wait
-            candidate = None
-        elif candidate in level_gate.get("blocked", ["UP", "DOWN"]):
-            candidate = None
 
     # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
     closed = seconds_left is not None and seconds_left <= 0
@@ -970,7 +933,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     source = signal.get("price_source") if signal else None
     if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
         if state.get("pending_count", 0) and state.get("pending_price_source") != source:
-            # Tres lecturas deben pertenecer a una misma referencia de precio.
+            # Reiniciar el estado pendiente si cambia la referencia de precio.
             state["pending_direction"] = None
             state["pending_count"] = 0
             state["pending_since"] = None
@@ -992,42 +955,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_last_at"] = None
         return
 
-    if state.get("first_direction") in ("UP", "DOWN"):
-        last = state.get("pending_last_at")
-        if isinstance(last, str):
-            try:
-                last = datetime.fromisoformat(last)
-            except ValueError:
-                last = None
-        since = state.get("pending_since")
-        if isinstance(since, str):
-            try:
-                since = datetime.fromisoformat(since)
-            except ValueError:
-                since = None
-
-        if (last is not None and ((now - last).total_seconds() > SIGNAL_CONFIRM_MAX_GAP
-                                  or (now - last).total_seconds() < 0)):
-            state["pending_direction"] = None
-            state["pending_count"] = 0
-            state["pending_since"] = None
-            state["pending_last_at"] = None
-            last = since = None
-        if state.get("pending_direction") != candidate:
-            state["pending_direction"] = candidate
-            state["pending_count"] = 1
-            state["pending_since"] = now.isoformat()
-            state["pending_last_at"] = now.isoformat()
-            return
-
-        if last is None or (now - last).total_seconds() >= SIGNAL_CONFIRM_INTERVAL:
-            state["pending_count"] = int(state.get("pending_count", 0)) + 1
-            state["pending_last_at"] = now.isoformat()
-
-        elapsed = (now - since).total_seconds() if since else 0
-        if (state["pending_count"] < SIGNAL_CONFIRM_READINGS
-                or elapsed < SIGNAL_CONFIRM_INTERVAL * (SIGNAL_CONFIRM_READINGS - 1)):
-            return
     state["active_direction"] = candidate
     state["active_since"] = now
     if state.get("first_direction") is None:
