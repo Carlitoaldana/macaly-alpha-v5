@@ -1228,6 +1228,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -1692,7 +1693,7 @@ class Bot:
             except KalshiAPIError as exc:
                 if exc.code in (401, 403):
                     raise
-                book_message = f'Libro de órdenes en espera. {exc}'
+                book_message = 'Esperando precios del mercado.'
             except (OSError, ValueError):
                 book_message = 'Libro de órdenes no disponible.'
         remaining=engine.get_seconds_remaining(market)
@@ -1718,17 +1719,17 @@ class Bot:
             if had_position:
                 message=book_message or 'Gestión de posición abierta.'
             elif time.monotonic()<getattr(self,'_enter_block_until',0):
-                message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
+                message=getattr(self,'_enter_block_msg','Entrada en espera.')
             else:
                 try:
                     message=self.enter(market, active, signal_at, sig)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
-                    message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
+                    message = 'Entrada en espera.'
                     if not isinstance(exc, KalshiAPIError) or exc.code != 429:
                         self._enter_block_until=time.monotonic()+20
                         self._enter_block_msg=message
-                        self.event('ERROR DE ENTRADA',message[:400])
+                        self.event('ERROR DE ENTRADA', f'{type(exc).__name__}: {exc}'[:400])
             if isinstance(self, ConnectedBot) and not old_positions:
                 # Quotes for the panel are optional and must not delay a new order.
                 try:
@@ -1756,8 +1757,11 @@ class Bot:
                 self.step()
             except Exception as e:
                 with self.lock:
-                    message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
-                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
+                    logging.getLogger(__name__).debug(
+                        'Bot cycle: %s, status=%s', type(e).__name__, getattr(e, 'code', None)
+                    )
+                    self.snapshot.update(status='SIN DATOS', message='Esperando datos verificados.',
+                                         signal=None, book=None)
             self.stop_event.wait(2)
 
     def start_worker(self):
@@ -1892,11 +1896,29 @@ class KalshiAccount:
             if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
             self._balance_value=value/100;self._balance_time=time.monotonic()
             return self._balance_value
-    def order(self,intent):
-        if intent['order_id']:
-            return self.request('GET','/portfolio/orders/'+quote(intent['order_id'],safe=''))['order']
-        for order in self.pages('/portfolio/orders','orders',{'ticker':intent['ticker']}):
-            if order.get('client_order_id')==intent['client_id']:return order
+    def order(self, intent):
+        order_id = intent['order_id']
+        ticker = intent['ticker']
+        client_id = intent['client_id']
+        if order_id:
+            try:
+                order = self.request('GET', '/portfolio/orders/' + quote(order_id, safe=''))['order']
+            except KalshiAPIError as exc:
+                if exc.code != 404:
+                    raise
+            else:
+                if (order.get('order_id'), order.get('client_order_id'), order.get('ticker')) != (
+                        order_id, client_id, ticker):
+                    raise ValueError('Kalshi devolvió una orden distinta a la registrada.')
+                return order
+
+        for path in ('/portfolio/orders', '/historical/orders'):
+            for order in self.pages(path, 'orders', {'ticker': ticker}):
+                found_id = order.get('order_id')
+                if (found_id and (not order_id or found_id == order_id)
+                        and order.get('client_order_id') == client_id
+                        and order.get('ticker') == ticker):
+                    return {**order, '_historical': path == '/historical/orders'}
         return None
 
 
@@ -2120,9 +2142,20 @@ class ConnectedBot(Bot):
         self.db.commit() # Journal BEFORE the only POST: an ambiguous response is never resubmitted.
         try:
             reply=self.account.request('POST','/portfolio/events/orders',body=body)
-            oid=reply.get('order_id') or (reply.get('order') or {}).get('order_id')
-            if oid:
-                self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',(oid,client_id));self.db.commit()
+            receipt = reply.get('order') or reply
+            oid = receipt.get('order_id') or reply.get('order_id')
+            if oid and receipt.get('client_order_id', client_id) == client_id:
+                filled = _plan_number(receipt.get('fill_count_fp', receipt.get('fill_count')))
+                submitted = _plan_number(body['count'])
+                remaining = _plan_number(receipt.get('remaining_count_fp', receipt.get('remaining_count')))
+                status = receipt.get('status')
+                if (filled is not None and submitted is not None and 0 <= filled <= submitted
+                        and (remaining == 0 or filled == submitted
+                             or status in ('executed', 'canceled', 'cancelled'))):
+                    plan['ioc_fill_count'] = filled
+                self.db.execute('UPDATE account_orders SET order_id=?, plan=? WHERE client_id=?',
+                                (oid, dumps(plan), client_id))
+                self.db.commit()
         except KalshiAPIError as exc:
             if exc.code in (400,401,403,404,422,429):
                 self.db.execute("UPDATE account_orders SET status='rejected' WHERE client_id=?",(client_id,));self.db.commit()
@@ -2133,15 +2166,37 @@ class ConnectedBot(Bot):
             return self._reconcile_orders_locked()
     def _reconcile_orders_locked(self):
         for intent in self.pending_orders():
-            order=self.account.order(intent)
-            if order is None:continue # Unknown is not zero fills. Never issue another order.
-            oid=order.get('order_id')
-            if oid:
-                self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',(oid,intent['client_id']));self.db.commit()
-            if order.get('status') not in ('executed','canceled','cancelled'):continue
-            count=_plan_number(order.get('fill_count_fp',order.get('fill_count')))
-            if count is None or count<0:raise ValueError('Cantidad ejecutada no verificable.')
-            fills=self.account.pages('/portfolio/fills','fills',{'order_id':oid}) if count else []
+            plan = json.loads(intent['plan'])
+            oid = intent['order_id']
+            count = _plan_number(plan.get('ioc_fill_count')) if oid else None
+            historical = False
+            if count is None:
+                order = self.account.order(intent)
+                if order is None:
+                    # Exact fills can establish a full execution even without the order record.
+                    count = _plan_number((plan.get('body') or {}).get('count'))
+                    if not oid or count is None or count <= 0:
+                        continue
+                else:
+                    oid = order.get('order_id')
+                    if not oid or (intent['order_id'] and oid != intent['order_id']):
+                        continue
+                    if not intent['order_id']:
+                        self.db.execute('UPDATE account_orders SET order_id=? WHERE client_id=?',
+                                        (oid, intent['client_id']))
+                        self.db.commit()
+                    if order.get('status') not in ('executed', 'canceled', 'cancelled'):
+                        continue
+                    count = _plan_number(order.get('fill_count_fp', order.get('fill_count')))
+                    historical = order.get('_historical', False)
+            if count is None or count < 0:
+                raise ValueError('Cantidad ejecutada no verificable.')
+            fills = []
+            if count:
+                if not historical:
+                    fills = self.account.pages('/portfolio/fills', 'fills', {'order_id': oid})
+                if historical or not fills:
+                    fills = self.account.pages('/historical/fills', 'fills', {'ticker': intent['ticker']})
             units=Decimal('0');value=Decimal('0');fees=Decimal('0');seen=set()
             for fill in fills:
                 if fill.get('order_id')!=oid:continue
@@ -2155,7 +2210,6 @@ class ConnectedBot(Bot):
                     raise ValueError('Detalle de ejecución inválido.')
                 units+=q;value+=q*(yes if intent['side']=='UP' else 1-yes);fees+=fee
             if abs(float(units)-count)>1e-6:continue # Wait for all fills, including partial IOC fills.
-            plan=json.loads(intent['plan'])
             with self.lock:
                 try:
                     if count:
@@ -2295,9 +2349,13 @@ class ConnectedBot(Bot):
         super().step()
     def view(self):
         result=super().view()
-        if self.pending_orders():result['message']='Orden de Kalshi pendiente de confirmar; no se enviará otra hasta resolverla.'
+        pending = self.pending_orders()
+        if pending:
+            intent = pending[0]
+            reference = intent['order_id'] or intent['client_id']
+            result['message'] = f'Orden …{reference[-6:]} pendiente de verificar en Kalshi. Operaciones en espera.'
         result.update(mode='REAL',
-                      execution_mode=self.account.environment,pending_orders=len(self.pending_orders()),
+                      execution_mode=self.account.environment,pending_orders=len(pending),
                       account_balance=None if self.auth_error else self.account_cash,account_balance_age=max(0,time.monotonic()-self.balance_at))
         return result
 
@@ -2352,12 +2410,8 @@ def _portal_connect(root, client, cash):
                         'WHERE order_id IS NOT NULL ORDER BY rowid DESC LIMIT 1'
                     ).fetchone()
                     if previous_order:
-                        try:
-                            order = client.order({'order_id': previous_order[0]})
-                        except KalshiAPIError as exc:
-                            if exc.code != 404:
-                                raise
-                            order = None
+                        order_id, client_id, ticker = previous_order
+                        order = client.order({'order_id': order_id, 'client_id': client_id, 'ticker': ticker})
                         if not isinstance(order, dict) or (
                             order.get('order_id'), order.get('client_order_id'), order.get('ticker')
                         ) != tuple(previous_order):
@@ -2423,7 +2477,7 @@ def _lock_kalshi_file(path):
 
 def _connect_kalshi(controller,payload):
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
-        raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
+        raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar.')
     controller.connection_stage='validar el modo y el estado del bot'
     portal = getattr(controller.connection_root, 'portal_account_locks', None) is not None
     if not portal and isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
@@ -3259,7 +3313,7 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
-const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.pending_orders?'ORDEN PENDIENTE':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
@@ -3400,19 +3454,20 @@ class Controller:
                 reply.update(csv=stream.getvalue(),message='Historial completo exportado.')
             else:
                 raise ValueError('Acción desconocida.')
+        except KalshiAPIError as exc:
+            message = ('Revisa la conexión de tu cuenta de Kalshi.' if exc.code in (401, 403)
+                       else 'Operación pendiente de verificar.' if action != 'connect_real'
+                       else 'Conexión con Kalshi pendiente.')
+            reply.update(ok=False,message=message)
         except ValueError as e:
             reply.update(ok=False,message=str(e))
         except Exception as exc:
             if action=='connect_real':
-                stage=getattr(self,'connection_stage','preparar la conexión')
-                if isinstance(exc,ImportError):
-                    message='Falta cryptography en el servidor. Añade cryptography>=43,<47 a requirements.txt y vuelve a desplegar.'
-                elif isinstance(exc,(OSError,sqlite3.Error)):
-                    message=f'No se pudo preparar el historial de Kalshi ({type(exc).__name__}). Comprueba que ALPHA_DB apunte a una carpeta escribible.'
-                else:
-                    # Report type/stage only: raw exceptions may contain credentials.
-                    message=f'No se pudo conectar al {stage} ({type(exc).__name__}). No se activaron compras.'
-                reply.update(ok=False,message=message)
+                logging.getLogger(__name__).debug(
+                    'Kalshi connection (%s): %s',
+                    getattr(self, 'connection_stage', 'inicio'), type(exc).__name__
+                )
+                reply.update(ok=False,message='Conexión con Kalshi pendiente.')
             else:
                 reply.update(ok=False,message='No se pudo completar la operación. No se confirmó el cambio.')
         if action=='connect_real':
@@ -3428,7 +3483,14 @@ class Controller:
         result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
         result['connection']=self.connection.copy()
         if getattr(self.bot, 'auth_error', None):
-            result['connection'].update(message=self.bot.auth_error, state='error')
+            result['connection'].update(message='Revisa la conexión de tu cuenta de Kalshi.', state='error')
+            if result.get('pause_reason') == self.bot.auth_error:
+                result['pause_reason'] = 'Entradas pausadas. Revisa tu conexión.'
+        for event in result['events']:
+            if event['kind'] == 'ERROR DE ENTRADA':
+                event.update(kind='ENTRADA', message='Entrada sin confirmar.')
+            elif event['kind'] == 'ERROR DE SALIDA':
+                event.update(kind='SALIDA', message='Salida sin confirmar.')
         result['mode']='REAL'
         if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
@@ -3488,8 +3550,9 @@ def _auto_connect_saved(controller,credentials):
             controller.connection['message']='Cuenta REAL conectada automáticamente. Entradas pausadas; pulsa INICIAR para comprar.'
         except Exception as exc:
             root.saved_retry_at=max(time.monotonic()+30,getattr(controller,'connect_retry_at',0))
-            message=str(exc) if isinstance(exc,ValueError) else 'No se pudo completar la conexión automática.'
-            controller.connection={'message':message+' Se reintentará automáticamente en al menos 30 segundos.','state':'error'}
+            logging.getLogger(__name__).debug('Automatic Kalshi connection: %s', type(exc).__name__)
+            controller.connection={'message':'Conexión con Kalshi pendiente. Se volverá a verificar automáticamente.',
+                                   'state':'error'}
 
 
 
@@ -3595,7 +3658,7 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         if db_path is not None:
             bot.portal_account_locks = Path(db_path).parent.parent / "kalshi-locks"
     except (OSError,RuntimeError):
-        st.error('El motor anterior sigue ocupando el historial. Reinicia la app para cargar esta versión.')
+        st.info('Bot en pausa. Reinicia la app para volver a abrir el historial.')
         st.stop()
     controller=st.session_state.get('alpha_controller')
     if controller is None or controller.connection_root is not bot:
