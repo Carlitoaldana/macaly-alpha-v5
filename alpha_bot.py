@@ -1463,38 +1463,6 @@ def fill_book(levels, quantity, limit=None):
             return total/quantity
     return None
 
-def size_for_budget(levels, dollars, fee_cents, limit):
-    """Calcula contratos disponibles dentro del límite y presupuesto.
-    Devuelve la cantidad parcial realmente disponible; nunca exige agotar el presupuesto.
-    fee_cents se conserva para compatibilidad con el modo de simulación.
-    """
-    remaining = Decimal(str(dollars)) * 100
-    fee = Decimal(str(fee_cents))
-    quantity = 0
-    value = Decimal('0')
-    for raw_price, raw_size in sorted(levels):
-        price = Decimal(str(raw_price))
-        if price > Decimal(str(limit)):
-            continue
-        unit = price + fee
-        if unit <= 0:
-            continue
-        available = int(Decimal(str(raw_size)))
-        if available <= 0:
-            continue
-        affordable = int(remaining // unit)
-        if affordable <= 0:
-            break
-        take = min(available, affordable)
-        quantity += take
-        value += price * take
-        remaining -= unit * take
-        if take < available:
-            break
-    if quantity <= 0:
-        return None
-    return quantity, float(value / quantity)
-
 class Bot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
@@ -1658,7 +1626,7 @@ class Bot:
         if reason:
             self._close(p,price,reason)
 
-    def enter(self,market,book,side,remaining,signal=None):
+    def enter(self, market, side, signal_at, signal):
         if not isinstance(self,ConnectedBot):
             return 'Lectura activa · conecta una cuenta solo para operar en real.'
         s=self.settings
@@ -1666,12 +1634,6 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        # La dirección de compra es la primera señal registrada de la ronda.
-        # El cerebro puede cambiar su señal activa sin cambiar ni bloquear esta entrada.
-        # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
-        routes = None
-        if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
-            return 'Libro atrasado; esperando datos actuales.'
         actual=engine.get_seconds_remaining(market)
         if actual is None or actual<=0:return 'Fuera de ventana de entrada.'
         total=self.totals()
@@ -1679,21 +1641,7 @@ class Bot:
             return 'Meta de ganancia acumulada alcanzada.'
         count=self.db.execute('SELECT COUNT(*) FROM trades WHERE ticker=?',(market['ticker'],)).fetchone()[0]
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
-        progression = self.martingale_plan()
-        allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
-        if budget<=0:return 'Saldo disponible agotado.'
-        # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
-        # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
-        # configurable del simulador para bloquear la entrada.
-        entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
-        sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
-        if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
-        quantity,price=sized
-        fee=quantity*entry_fee_rate/100
-        cost=price*quantity/100+fee
-        if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
-        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
+        return self._execute_entry(market, side, signal_at)
 
     def _execute_entry(self, *args, **kwargs):
         raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
@@ -1736,17 +1684,19 @@ class Bot:
         signal_at = time.monotonic()
         book = None
         book_message = None
-        if isinstance(self, ConnectedBot):
+        if isinstance(self, ConnectedBot) and old_positions:
             try:
                 book = observed_books.get(market['ticker'])
                 if book is None or time.monotonic() - book['at'] > 5:
                     book = self.feed.book(market['ticker'])
             except KalshiAPIError as exc:
-                if exc.code != 429:
+                if exc.code in (401, 403):
                     raise
                 book_message = f'Libro de órdenes en espera. {exc}'
+            except (OSError, ValueError):
+                book_message = 'Libro de órdenes no disponible.'
         remaining=engine.get_seconds_remaining(market)
-        if remaining is None or remaining<=0 or (book is not None and time.monotonic()-signal_at>5):
+        if remaining is None or remaining<=0 or time.monotonic()-signal_at>5:
             raise ValueError('Lectura vencida durante la consulta; esperando ronda actual.')
         with self.lock:
             row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
@@ -1765,16 +1715,13 @@ class Bot:
                 if book is not None and p['ticker']==market['ticker']:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
-            buy_side=state.get('first_direction')
-            if book_message:
-                message=book_message
-            elif had_position:
-                message='Gestión de posición abierta.'
+            if had_position:
+                message=book_message or 'Gestión de posición abierta.'
             elif time.monotonic()<getattr(self,'_enter_block_until',0):
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
             else:
                 try:
-                    message=self.enter(market,book,buy_side,remaining,signal=sig)
+                    message=self.enter(market, active, signal_at, sig)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
@@ -1782,10 +1729,16 @@ class Bot:
                         self._enter_block_until=time.monotonic()+20
                         self._enter_block_msg=message
                         self.event('ERROR DE ENTRADA',message[:400])
+            if isinstance(self, ConnectedBot) and not old_positions:
+                # Quotes for the panel are optional and must not delay a new order.
+                try:
+                    book = self.feed.book(market['ticker'])
+                except (OSError, ValueError):
+                    pass
             if not self.positions() and self.close_requested:
                 self.close_requested=False
-            if buy_side is None and not had_position and not book_message:
-                message=state.get('opening_conflict') or 'Esperando primera señal confirmada de la ronda.'
+            if active is None and not had_position:
+                message=state.get('opening_conflict') or 'Esperando señal confirmada de la ronda.'
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -2158,7 +2111,7 @@ class ConnectedBot(Bot):
         book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
         body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
               'count':format(Decimal(str(count)),'.2f'),'price':format(Decimal(str(yes_price))/100,'.4f'),
-              'time_in_force':'fill_or_kill' if action=='buy' else 'immediate_or_cancel',
+              'time_in_force':'immediate_or_cancel',
               'self_trade_prevention_type':'taker_at_cross','reduce_only':action=='sell',
               'cancel_order_on_pause':True}
         plan={**plan,'body':body}
@@ -2263,26 +2216,32 @@ class ConnectedBot(Bot):
             else:
                 self.put('martingale_level',level+1)
 
-    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
-        if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
-        self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-        progression=self.martingale_plan()
-        cash=min(self.totals()['cash'],self.account_cash)
-        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
-        limit=int(self.settings['max_entry_cents'])
-        self._position_check(market['ticker'],0)
-        fresh=self.feed.book(market['ticker'])
-        if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        # Recalcular con el libro fresco: el tope es el precio configurado,
-        # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
-        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
-        sized=size_for_budget(fresh_asks,budget,0,limit)
-        if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
-        qty,avg_price=sized
-        if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
+    def _execute_entry(self, market, side, signal_at):
+        if self.pending_orders():
+            return 'Esperando confirmación de Kalshi; no se repite la compra.'
+        self.account_cash = self.account.balance()
+        self.balance_at = time.monotonic()
+        progression = self.martingale_plan()
+        cash = min(Decimal(str(self.totals()['cash'])), Decimal(str(self.account_cash)))
+        if progression['enabled']:
+            allocation = Decimal(str(progression['budget']))
+        else:
+            allocation = cash * Decimal(str(self.settings['risk_pct'])) / 100
+        budget = min(Decimal(str(self.settings['max_trade_dollars'])), cash, allocation)
+        if budget < Decimal('0.01'):
+            return 'El presupuesto por entrada no alcanza para un contrato de 1¢.'
+        # Compute the quantity at the submitted cap so even a worse fill stays within budget.
+        budget_cents = int(budget * 100)
+        limit = min(int(self.settings['max_entry_cents']), budget_cents)
+        if limit <= 0:
+            return 'Configura un límite de entrada de al menos 1¢.'
+        qty = budget_cents // limit
+        self._position_check(market['ticker'], 0)
+        remaining = engine.get_seconds_remaining(market)
+        if remaining is None or remaining <= 0 or time.monotonic() - signal_at > 5:
+            return 'Ronda o señal vencida; esperando la próxima lectura.'
         plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
+              'sl_pct':self.settings['stop_loss_pct'],'budget':float(budget),
               'martingale_level':progression['level'] if progression['enabled'] else None}
         access_allowed = getattr(self, 'access_allowed', None)
         if access_allowed is not None and not access_allowed():
