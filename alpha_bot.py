@@ -2646,7 +2646,44 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .mini-radar strong{color:var(--ring-color);font-size:24px;line-height:1;font-variant-numeric:tabular-nums}
 .mini-radar small{color:var(--muted);font-size:8px;line-height:1.2}
 .goal-amount{font-size:10px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-width:0}
-.goal-orbit{position:absolute;inset:-7px;border:1px solid #cda95a42;border-radius:50%;pointer-events:none;animation:sweep 13s linear infinite;background:radial-gradient(circle at 50% 1%,#fff1c3 0 1.5px,#edbd6177 2.5px,transparent 5px),radial-gradient(circle at 90% 79%,#ffe6a6 0 1px,#edbd6166 2px,transparent 4px),radial-gradient(circle at 7% 73%,#ffe6a6 0 1px,#edbd6166 2px,transparent 4px)}
+.mini-radar .ring-progress{
+  inset:2px;
+  background:conic-gradient(var(--ring-color) var(--ring-progress),#305181 var(--ring-progress));
+  mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));
+}
+.goal-ticks,.goal-start,.goal-end,.goal-orbit{
+  position:absolute;border-radius:50%;pointer-events:none;
+}
+.goal-ticks{inset:-8px}
+.goal-ticks::before,.goal-ticks::after,.goal-orbit::before,.goal-orbit::after,
+.goal-start::before,.goal-end::before{content:"";position:absolute}
+.goal-ticks::before{
+  inset:3px;border-radius:50%;
+  background:repeating-conic-gradient(from 8deg,#7198d4a0 0deg 1.2deg,transparent 1.2deg 20deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 calc(100% - 2px));
+}
+.goal-ticks::after{
+  inset:0;border-radius:50%;
+  background:repeating-conic-gradient(from 44deg,#dbe8f6 0deg 1.8deg,transparent 1.8deg 90deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
+}
+.goal-start,.goal-end{inset:2px;opacity:0}
+.goal-end{transform:rotate(var(--goal-angle,0deg));transition:transform .55s ease-out}
+.goal-start::before,.goal-end::before{
+  top:0;left:50%;width:7px;height:7px;transform:translateX(-50%);border-radius:50%;
+  background:var(--ring-color);
+}
+.mini-radar.goal-in-progress :is(.goal-start,.goal-end){opacity:1}
+.goal-orbit{inset:-11px;animation:sweep 6.5s linear infinite}
+.goal-orbit::before{
+  inset:0;border-radius:50%;
+  background:conic-gradient(transparent 0deg 285deg,#b7783300 292deg,#dd964f66 316deg,#ffc65f 341deg,#fff1b8 360deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
+}
+.goal-orbit::after{
+  top:0;left:50%;width:9px;height:5px;transform:translateX(-50%);border-radius:50%;
+  background:#fff1c2;box-shadow:0 0 7px 2px #ffc75f88;
+}
 .mini-radar.goal-reached{--ring-color:var(--green);animation:goal-flash 1.2s ease-out}
 .mini-radar.goal-reached small{color:var(--green)}
 @keyframes goal-flash{50%{box-shadow:0 0 24px #56e9b698}}
@@ -2754,7 +2791,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .metrics strong{font-size:22px}
 .radar-meta{padding:0 10px 14px}
 .chip{padding:8px;font-size:9px}}
-@media(prefers-reduced-motion:reduce){.sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .ring-progress{animation:none}.ring-progress,.radar-orbit,.radar-lead{transition:none}}
+@media(prefers-reduced-motion:reduce){.sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .ring-progress{animation:none}.ring-progress,.radar-orbit,.radar-lead,.goal-end{transition:none}}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2795,7 +2832,10 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span>⌁</span>Conexión</button>
 </nav>
 <div class="mini-radar">
+<span class="goal-ticks" aria-hidden="true"></span>
 <span class="ring-progress" aria-hidden="true"></span>
+<span class="goal-start" aria-hidden="true"></span>
+<span class="goal-end" aria-hidden="true"></span>
 <span class="goal-orbit" aria-hidden="true"></span>
 <strong>0%</strong>
 <span class="goal-amount" id="goalAmount"></span>
@@ -3413,6 +3453,8 @@ function updateGoalRing(realized,goal){
   const indicator=$('.mini-radar');
   const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
   indicator.style.setProperty('--ring-progress',progress+'%');
+  indicator.style.setProperty('--goal-angle',progress*3.6+'deg');
+  indicator.classList.toggle('goal-in-progress',progress>0&&progress<100);
   indicator.classList.toggle('goal-reached',progress>=100);
   setText($('.mini-radar strong'),(progress<100?Math.floor(progress):100)+'%');
   setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
