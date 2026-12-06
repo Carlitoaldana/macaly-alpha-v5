@@ -2629,7 +2629,7 @@ button,input,select{font:inherit}
 button{cursor:pointer;color:var(--text);border:1px solid #7790c8;background:linear-gradient(#294c94,#142958);border-radius:5px;padding:10px 14px}
 button:hover{filter:brightness(1.25)}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
-.app{max-width:1600px;margin:auto;display:grid;grid-template-columns:190px minmax(0,1fr);min-height:100vh;padding:12px;gap:14px}
+.app{max-width:1600px;margin:auto;display:grid;grid-template-columns:190px minmax(0,1fr);padding:12px;gap:14px}
 .sidebar{border:1px solid #6176a6;background:linear-gradient(135deg,#142753,#080e23);padding:18px 10px;display:flex;flex-direction:column;gap:8px;box-shadow:inset 0 0 20px #263d6f}
 .brand{text-align:center;color:var(--gold);font-size:23px;font-weight:900;letter-spacing:1px}
 .jc-brand-logo{display:block;width:156px;max-width:100%;height:auto;margin:0 auto;object-fit:contain}
@@ -2715,7 +2715,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .position .amount{font-size:30px}
 .settings-grid{grid-template-columns:1fr}
 .metrics{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:600px){.app{display:block;padding:8px}
+@media(max-width:600px){.app{display:block;min-height:100vh;padding:8px}
 .sidebar{padding:10px;margin-bottom:10px}
 .brand{font-size:19px}
 .side-state,.mini-radar,.sidebar footer{display:none}
@@ -3099,7 +3099,18 @@ const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'con
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
 let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
-let lastHeight=0;function height(){let h=Math.max(650,document.documentElement.scrollHeight);if(h!==lastHeight){lastHeight=h;post('streamlit:setFrameHeight',{height:h})}}
+const phoneLayout=window.matchMedia('(max-width:600px)');
+let lastHeight=0;
+function height(){
+  // The two-column panel must be able to shrink when its iframe is taller than its content.
+  const h=phoneLayout.matches
+    ? Math.max(650,document.documentElement.scrollHeight)
+    : Math.ceil($('.app').getBoundingClientRect().height);
+  if(h!==lastHeight){
+    lastHeight=h;
+    post('streamlit:setFrameHeight',{height:h});
+  }
+}
 function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hidden');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'),4500)}
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
