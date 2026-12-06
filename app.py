@@ -2641,9 +2641,15 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .nav button{text-align:left;text-transform:uppercase;font-weight:700;font-size:11px;padding:12px 10px}
 .nav button.active{color:var(--gold);border-color:var(--gold);background:linear-gradient(100deg,#5a492a,#1e2540)}
 .nav button span{color:#90a9da;display:inline-block;width:24px}
-.mini-radar{width:110px;height:110px;border:2px solid var(--gold);border-radius:50%;margin:30px auto 10px;display:grid;place-content:center;background:repeating-radial-gradient(circle,#15295a 0 20px,#476899 21px 22px);box-shadow:0 0 30px #183a7e}
-.mini-radar strong{color:var(--gold);font-size:25px;text-align:center}
-.mini-radar small{text-align:center;font-size:9px}
+@property --ring-progress{syntax:"<percentage>";inherits:true;initial-value:0%}
+.mini-radar{position:relative;isolation:isolate;width:112px;max-width:100%;aspect-ratio:1;border-radius:50%;margin:30px auto 10px;padding:11px;display:grid;align-content:center;justify-items:center;gap:3px;text-align:center;background:radial-gradient(circle,#15295a,#08172e);box-shadow:0 0 24px #183a7e;--ring-color:var(--gold)}
+.mini-radar strong{color:var(--ring-color);font-size:24px;line-height:1;font-variant-numeric:tabular-nums}
+.mini-radar small{color:var(--muted);font-size:8px;line-height:1.2}
+.goal-amount{font-size:10px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-width:0}
+.goal-orbit{position:absolute;inset:-7px;border:1px solid #cda95a42;border-radius:50%;pointer-events:none;animation:sweep 13s linear infinite;background:radial-gradient(circle at 50% 1%,#fff1c3 0 1.5px,#edbd6177 2.5px,transparent 5px),radial-gradient(circle at 90% 79%,#ffe6a6 0 1px,#edbd6166 2px,transparent 4px),radial-gradient(circle at 7% 73%,#ffe6a6 0 1px,#edbd6166 2px,transparent 4px)}
+.mini-radar.goal-reached{--ring-color:var(--green);animation:goal-flash 1.2s ease-out}
+.mini-radar.goal-reached small{color:var(--green)}
+@keyframes goal-flash{50%{box-shadow:0 0 24px #56e9b698}}
 .sidebar footer{margin-top:auto;border-top:1px solid #354975;padding-top:18px;color:var(--muted);font-size:10px;line-height:1.8}
 .topbar{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--gold);background:linear-gradient(100deg,#234483,#131e3d);padding:13px 18px;gap:14px;border-radius:5px;box-shadow:0 4px 15px #020612}
 .topbar small,.label{font-size:9px;letter-spacing:1px;color:var(--muted);display:block;margin-bottom:6px}
@@ -2657,12 +2663,27 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .summary{display:grid;grid-template-columns:minmax(0,1fr) 240px;gap:12px}
 .radar-panel{text-align:center;position:relative}
 .radar-sub{font-size:10px;color:var(--muted);margin:10px}
-.radar{position:relative;margin:25px auto;width:min(340px,76%);aspect-ratio:1;border-radius:50%;border:2px solid var(--gold);background:repeating-radial-gradient(circle,transparent 0 17%,#6985b3 17.4% 17.8%,transparent 18.2% 23%),conic-gradient(from 275deg,#1ca4bd77,transparent 60deg),radial-gradient(circle,#18316b,#08172e);box-shadow:0 0 0 6px #09142b,0 0 0 7px #5b78ab,0 0 30px #0e6abc66}
+.radar{position:relative;margin:25px auto;width:min(340px,76%);aspect-ratio:1;border-radius:50%;border:2px solid #5c82b8;background:repeating-radial-gradient(circle,transparent 0 17%,#6985b3 17.4% 17.8%,transparent 18.2% 23%),conic-gradient(from 275deg,#1ca4bd77,transparent 60deg),radial-gradient(circle,#18316b,#08172e);box-shadow:0 0 0 6px #09142b,0 0 0 7px #5b78ab,0 0 30px #0e6abc66}
 .radar:before,.radar:after{content:'';position:absolute;background:#708bb565}
 .radar:before{width:1px;height:100%;left:50%}
 .radar:after{height:1px;width:100%;top:50%;left:0}
 .sweep{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 0deg,transparent 290deg,#34d7cd22 330deg,#9fffea99 359deg,transparent 360deg);animation:sweep 12s linear infinite}
 .radar.paused .sweep{animation-play-state:paused}
+.ring-progress,.radar-orbit{position:absolute;border-radius:50%;pointer-events:none}
+.ring-progress{inset:0;background:conic-gradient(var(--ring-color) var(--ring-progress),#41639988 var(--ring-progress));mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));transition:--ring-progress .55s ease-out,opacity .25s ease-out}
+.radar .ring-progress{inset:-3px;--ring-color:#5bf3ba;opacity:0;z-index:3}
+.radar.gaining .ring-progress,.radar.closed-win .ring-progress{opacity:1}
+.radar-lead{position:absolute;inset:-3px;z-index:3;border-radius:50%;pointer-events:none;transform:rotate(var(--radar-angle,0deg));opacity:0;transition:transform .55s ease-out,opacity .25s ease-out}
+.radar-lead:before{content:"";position:absolute;top:2px;left:50%;width:6px;height:6px;border-radius:50%;transform:translate(-50%,-50%);background:#c3ffe7;box-shadow:0 0 8px 3px #5bf3baaa}
+.radar.gaining .radar-lead{opacity:1}
+.radar.closed-win .radar-lead{opacity:0}
+.radar-orbit{inset:-4px;z-index:3;background:conic-gradient(from 0deg,transparent 0 303deg,#e2b85b33 320deg,#ffd986 350deg,#fff2c8 357deg,transparent 360deg);mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));animation:sweep 7s linear infinite;transition:opacity .25s ease-out}
+.radar.gaining .radar-orbit,.radar.closed-win .radar-orbit{opacity:0}
+.radar.closed-win .ring-progress{--ring-progress:100%;transition:none;animation:radar-flash 1.8s ease-out}
+@keyframes radar-flash{0%,100%{filter:brightness(1)}22%{filter:brightness(1.8)}}
+.radar-core .radar-outcome{display:none;color:var(--green);font-size:clamp(10px,1.6vw,15px);line-height:1.2;letter-spacing:0}
+.radar.closed-win .radar-core :is(b,#radarMode){display:none}
+.radar.closed-win .radar-outcome{display:block}
 @keyframes sweep{to{transform:rotate(360deg)}}
 .radar-core{position:absolute;inset:35%;border:1px solid var(--gold);border-radius:50%;background:radial-gradient(#1a335c,#080d1e);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2;box-shadow:0 0 25px #071327}
 .radar-core b{font-size:clamp(14px,2.3vw,25px);color:var(--gold);letter-spacing:1px}
@@ -2733,7 +2754,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .metrics strong{font-size:22px}
 .radar-meta{padding:0 10px 14px}
 .chip{padding:8px;font-size:9px}}
-@media(prefers-reduced-motion:reduce){.sweep{animation:none}}
+@media(prefers-reduced-motion:reduce){.sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .ring-progress{animation:none}.ring-progress,.radar-orbit,.radar-lead{transition:none}}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2774,8 +2795,11 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span>⌁</span>Conexión</button>
 </nav>
 <div class="mini-radar">
+<span class="ring-progress" aria-hidden="true"></span>
+<span class="goal-orbit" aria-hidden="true"></span>
 <strong>0%</strong>
-<small>OBJETIVO ACUMULADO</small>
+<span class="goal-amount" id="goalAmount"></span>
+<small id="goalStatus">OBJETIVO ACUMULADO</small>
 </div>
 <footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
@@ -2819,8 +2843,10 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </span>
 </div>
 <div class="radar paused" id="radar">
-<div class="sweep">
-</div>
+<div class="sweep" aria-hidden="true"></div>
+<span class="ring-progress" aria-hidden="true"></span>
+<span class="radar-orbit" aria-hidden="true"></span>
+<span class="radar-lead" aria-hidden="true"></span>
 <span class="rnum n">00</span>
 <span class="rnum e">15</span>
 <span class="rnum s">30</span>
@@ -2828,6 +2854,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="radar-core">
 <b id="radarSignal">ALPHA</b>
 <small id="radarMode">EDGE</small>
+<small class="radar-outcome" role="status"></small>
 </div>
 </div>
 <div class="radar-meta">
@@ -3382,6 +3409,77 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
   }
 }
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
+function updateGoalRing(realized,goal){
+  const indicator=$('.mini-radar');
+  const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
+  indicator.style.setProperty('--ring-progress',progress+'%');
+  indicator.classList.toggle('goal-reached',progress>=100);
+  setText($('.mini-radar strong'),(progress<100?Math.floor(progress):100)+'%');
+  setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
+  setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
+}
+function showRadarProgress(progress){
+  const radar=$('#radar');
+  radar.classList.toggle('gaining',progress>0);
+  radar.style.setProperty('--ring-progress',progress+'%');
+  radar.style.setProperty('--radar-angle',progress*3.6+'deg');
+}
+function tradeGroup(trade){
+  // Partial fills keep the original entry evidence when the remaining row is split off.
+  try{
+    const entry=JSON.parse(trade.entry_evidence||'{}');
+    const order=entry?.client_order_id||entry?.order_id;
+    if(order)return 'entry:'+order;
+  }catch{}
+  return 'trade:'+trade.id;
+}
+function recentWinningClose(snapshot,now){
+  if(snapshot.execution_mode!=='live')return null;
+  const openGroups=new Set(snapshot.positions.map(tradeGroup));
+  const closedGroups=new Map();
+  for(const trade of snapshot.trades){
+    if(!trade.closed)continue;
+    const group=tradeGroup(trade);
+    if(openGroups.has(group))continue;
+    const summary=closedGroups.get(group)||{pnl:0,closedAt:0};
+    summary.pnl+=trade.pnl||0;
+    summary.closedAt=Math.max(summary.closedAt,Date.parse(trade.closed)||0);
+    closedGroups.set(group,summary);
+  }
+  let latest=null;
+  for(const [group,{pnl,closedAt}] of closedGroups){
+    if(pnl>0&&now-closedAt>=0&&now-closedAt<8000&&(!latest||closedAt>latest.closedAt)){
+      latest={key:group+'@'+closedAt,closedAt};
+    }
+  }
+  return latest;
+}
+let lastRadarClose=null,radarFlashTimer;
+function updateRadarPosition(snapshot,net,netAtTarget){
+  // A winning position gets a short green marker when no profitable target is set.
+  const progress=snapshot.positions.length&&net>0
+    ? (netAtTarget>0?Math.min(98,net/netAtTarget*100):10)
+    : 0;
+  showRadarProgress(progress);
+  const radar=$('#radar');
+  const outcome=$('.radar-outcome');
+  if(snapshot.execution_mode!=='live'){
+    clearTimeout(radarFlashTimer);
+    radar.classList.remove('closed-win');
+    setText(outcome,'');
+    return;
+  }
+  const close=recentWinningClose(snapshot,Date.now());
+  if(!close||close.key===lastRadarClose)return;
+  lastRadarClose=close.key;
+  clearTimeout(radarFlashTimer);
+  radar.classList.add('closed-win');
+  setText(outcome,'CERRADA CON GANANCIA');
+  radarFlashTimer=setTimeout(()=>{
+    radar.classList.remove('closed-win');
+    setText(outcome,'');
+  },1800);
+}
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
@@ -3390,8 +3488,14 @@ const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');setText($('.mini-radar strong'),progress.toFixed(0)+'%');
-let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}net+=(value-p.entry*p.quantity)/100-p.entry_fee-s.settings.fee_cents_per_contract*p.quantity/100}
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
+let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
+  net+=(value-p.entry*p.quantity)/100-fees;
+  const target=p.tp_pct??s.settings.take_profit_pct;
+  hasTarget=hasTarget&&target>0&&target<=100;
+  netAtTarget+=(target-p.entry)*p.quantity/100-fees;
+}
+updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
 setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));setText($('#unrealized'),marked?((net>0?'+':'')+money(net)):'—');$('#unrealized').style.color=marked&&s.positions.length?(net>0?'#34d399':net<0?'#f87171':'inherit'):'inherit';setText($('#positionNote'),s.positions.length?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
@@ -3411,6 +3515,7 @@ function tick(){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
+    showRadarProgress(0);
   }
 }
 const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
