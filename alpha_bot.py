@@ -2700,36 +2700,121 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .summary{display:grid;grid-template-columns:minmax(0,1fr) 240px;gap:12px}
 .radar-panel{text-align:center;position:relative}
 .radar-sub{font-size:10px;color:var(--muted);margin:10px}
-.radar{position:relative;margin:25px auto;width:min(340px,76%);aspect-ratio:1;border-radius:50%;border:2px solid #5c82b8;background:repeating-radial-gradient(circle,transparent 0 17%,#6985b3 17.4% 17.8%,transparent 18.2% 23%),conic-gradient(from 275deg,#1ca4bd77,transparent 60deg),radial-gradient(circle,#18316b,#08172e);box-shadow:0 0 0 6px #09142b,0 0 0 7px #5b78ab,0 0 30px #0e6abc66}
-.radar:before,.radar:after{content:'';position:absolute;background:#708bb565}
-.radar:before{width:1px;height:100%;left:50%}
-.radar:after{height:1px;width:100%;top:50%;left:0}
-.sweep{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 0deg,transparent 290deg,#34d7cd22 330deg,#9fffea99 359deg,transparent 360deg);animation:sweep 12s linear infinite}
+/* Session radar: the outer track follows the open position; the inner sweep shows market activity. */
+.radar{
+  position:relative;isolation:isolate;container-type:inline-size;width:min(340px,76%);aspect-ratio:1;
+  margin:25px auto;border:1px solid #416394;border-radius:50%;
+  background:radial-gradient(circle,
+    transparent 37%,#36577e 37.3% 37.75%,transparent 38% 54%,
+    #36577e 54.3% 54.75%,transparent 55% 65%,#456991 65.3% 65.7%,transparent 66%),
+    radial-gradient(circle,#0a1b38,#08152e 76%);
+  box-shadow:0 0 0 5px #0a1630,0 0 0 6px #345782,0 0 22px #12466d55;
+}
+.radar::before,.radar::after{content:"";position:absolute;background:#5d81b147;pointer-events:none}
+.radar::before{width:1px;height:100%;left:50%}
+.radar::after{height:1px;width:100%;top:50%;left:0}
+.sweep{
+  position:absolute;inset:2px;border-radius:50%;pointer-events:none;mix-blend-mode:screen;
+  background:conic-gradient(transparent 0deg 290deg,#219bb21a 305deg,#36c3d055 351deg,#77e5e977 359deg,transparent 360deg);
+  animation:sweep 12s linear infinite;
+}
 .radar.paused .sweep{animation-play-state:paused}
-.ring-progress,.radar-orbit{position:absolute;border-radius:50%;pointer-events:none}
+.radar-ticks,.radar-progress,.radar-orbit,.radar-lead,.radar-close-wave{
+  position:absolute;border-radius:50%;pointer-events:none;
+}
+.radar-ticks{
+  inset:-9px;
+  background:repeating-conic-gradient(from 0deg,#7da4d39c 0deg .55deg,transparent .55deg 15deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));
+}
+.ring-progress{position:absolute;border-radius:50%;pointer-events:none}
 .ring-progress{inset:0;background:conic-gradient(var(--ring-color) var(--ring-progress),#41639988 var(--ring-progress));mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));transition:--ring-progress .55s ease-out,opacity .25s ease-out}
-.radar .ring-progress{inset:-3px;--ring-color:#5bf3ba;opacity:0;z-index:3}
+.radar-progress{inset:-3px;z-index:3;filter:drop-shadow(0 0 4px #59ecc99e)}
+.radar .ring-progress{
+  --ring-color:#73f4d4;inset:0;opacity:0;
+  background:conic-gradient(var(--ring-color) var(--ring-progress),transparent var(--ring-progress));
+  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
+}
 .radar.gaining .ring-progress,.radar.closed-win .ring-progress{opacity:1}
-.radar-lead{position:absolute;inset:-3px;z-index:3;border-radius:50%;pointer-events:none;transform:rotate(var(--radar-angle,0deg));opacity:0;transition:transform .55s ease-out,opacity .25s ease-out}
-.radar-lead:before{content:"";position:absolute;top:2px;left:50%;width:6px;height:6px;border-radius:50%;transform:translate(-50%,-50%);background:#c3ffe7;box-shadow:0 0 8px 3px #5bf3baaa}
-.radar.gaining .radar-lead{opacity:1}
-.radar.closed-win .radar-lead{opacity:0}
-.radar-orbit{inset:-4px;z-index:3;background:conic-gradient(from 0deg,transparent 0 303deg,#e2b85b33 320deg,#ffd986 350deg,#fff2c8 357deg,transparent 360deg);mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));animation:sweep 7s linear infinite;transition:opacity .25s ease-out}
+.radar-lead{inset:0;opacity:0;transform:rotate(var(--radar-angle,0deg));transition:transform .55s ease-out,opacity .25s ease-out}
+.radar-lead::before,.radar-progress::before,.radar-orbit::before,.radar-orbit::after{content:"";position:absolute}
+.radar-lead::before,.radar-progress::before{
+  top:2.5px;left:50%;width:5px;height:5px;border-radius:50%;
+  transform:translate(-50%,-50%);background:#c6fff0;
+}
+.radar-lead::before{width:6px;height:6px;box-shadow:0 0 6px 2px #5bf3bab3}
+.radar-progress::before{opacity:0;background:#73f4d4}
+.radar.gaining .radar-lead,.radar.gaining .radar-progress::before{opacity:1}
+.radar.closed-win .radar-lead,.radar.closed-win .radar-progress::before{opacity:0}
+.radar-orbit{inset:-3px;z-index:3;animation:sweep 7s linear infinite;transition:opacity .25s ease-out}
+.radar-orbit::before{
+  inset:0;border-radius:50%;
+  background:conic-gradient(transparent 0deg 301deg,#c9914100 304deg,#d9ac5a55 321deg,#ffd785 350deg,#fff4d1 360deg);
+  mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));
+}
+.radar-orbit::after{
+  top:2px;left:50%;width:7px;height:5px;border-radius:50%;transform:translate(-50%,-50%);
+  background:#fff4d1;box-shadow:0 0 9px 3px #ffc96e88;
+}
 .radar.gaining .radar-orbit,.radar.closed-win .radar-orbit{opacity:0}
-.radar.closed-win .ring-progress{--ring-progress:100%;transition:none;animation:radar-flash 1.8s ease-out}
-@keyframes radar-flash{0%,100%{filter:brightness(1)}22%{filter:brightness(1.8)}}
-.radar-core .radar-outcome{display:none;color:var(--green);font-size:clamp(10px,1.6vw,15px);line-height:1.2;letter-spacing:0}
-.radar.closed-win .radar-core :is(b,#radarMode){display:none}
-.radar.closed-win .radar-outcome{display:block}
+.radar.closed-win .ring-progress{--ring-progress:100%;transition:none}
+.radar-close-wave{
+  inset:-3px;border:1px solid #9effe5;box-shadow:0 0 10px #55f4bd88;
+  opacity:0;z-index:4;
+}
+.radar-close-spark{
+  position:absolute;top:0;left:50%;width:54px;height:54px;width:16cqw;height:16cqw;
+  z-index:5;opacity:0;pointer-events:none;transform:translate(-50%,-50%);
+  filter:drop-shadow(0 0 8px #68ffcf) drop-shadow(0 0 10px #68ffcf80);
+}
+.radar-close-spark::before,.radar-close-spark::after{content:"";position:absolute}
+.radar-close-spark::before{
+  inset:0;background:#d2fff0;
+  clip-path:polygon(50% 0%,55% 38%,81% 19%,62% 45%,100% 50%,62% 55%,81% 81%,55% 62%,
+    50% 100%,45% 62%,19% 81%,38% 55%,0% 50%,38% 45%,19% 19%,45% 38%);
+}
+.radar-close-spark::after{inset:40%;border-radius:50%;background:#f2fff9}
+.radar.closed-win .radar-close-spark{animation:radar-close-spark .9s ease-out both}
+.radar.closed-win .radar-close-wave{animation:radar-close-wave .82s ease-out both}
+@keyframes radar-close-spark{
+  0%{opacity:0;transform:translate(-50%,-50%) scale(.25)}
+  25%{opacity:1;transform:translate(-50%,-50%) scale(1)}
+  100%{opacity:0;transform:translate(-50%,-50%) scale(.45)}
+}
+@keyframes radar-close-wave{
+  0%{opacity:0;transform:scale(1)}
+  21%{opacity:.82}
+  100%{opacity:0;transform:scale(1.17)}
+}
 @keyframes sweep{to{transform:rotate(360deg)}}
-.radar-core{position:absolute;inset:35%;border:1px solid var(--gold);border-radius:50%;background:radial-gradient(#1a335c,#080d1e);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2;box-shadow:0 0 25px #071327}
-.radar-core b{font-size:clamp(14px,2.3vw,25px);color:var(--gold);letter-spacing:1px}
-.radar-core small{font-size:9px;letter-spacing:2px}
-.rnum{position:absolute;color:#dbe5ff;font-size:10px;z-index:3}
-.n{top:8px;left:48%}
-.s{bottom:8px;left:48%}
-.e{right:8px;top:48%}
-.w{left:8px;top:48%}
+.radar-core{
+  position:absolute;inset:32%;border:1px solid #799bc7;border-radius:50%;z-index:2;
+  display:grid;place-items:center;text-align:center;
+  background:radial-gradient(circle,#101f3e,#091630);transition:background .25s,border-color .25s;
+}
+.radar-signal,.radar-waiting,.radar-outcome{
+  position:absolute;inset:0;display:grid;place-content:center;justify-items:center;
+  opacity:0;visibility:hidden;transition:opacity .26s ease,visibility .26s ease;
+}
+.radar-signal b{font-size:18px;font-size:clamp(14px,5.7cqw,23px);line-height:1;color:#edf6ff}
+.radar-core small{font-size:8px;font-size:clamp(6px,2.6cqw,10px);line-height:1.2}
+.radar-signal small{margin-top:5px;color:#b6cbe8;letter-spacing:.09em}
+.radar.waiting:not(.closed-win) .radar-core{background:transparent;border-color:transparent}
+.radar.waiting:not(.closed-win) .radar-waiting,
+.radar:not(.waiting):not(.closed-win) .radar-signal,
+.radar.closed-win .radar-outcome{opacity:1;visibility:visible}
+.radar-waiting img{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}
+.radar-waiting small{
+  position:absolute;top:calc(100% + 8px);left:50%;width:max-content;
+  transform:translateX(-50%);color:#dceaff;letter-spacing:.2em;text-shadow:0 1px 5px #030b1e;
+}
+.radar-outcome{gap:4px;color:#80f4d6}
+.radar-outcome-title{font-size:12px;font-size:clamp(9px,4.05cqw,15px);font-weight:700;line-height:1}
+.rnum{position:absolute;color:#dbe5ff;font-size:10px;line-height:1;z-index:3;font-variant-numeric:tabular-nums}
+.n{top:7%;left:50%;transform:translateX(-50%)}
+.s{bottom:7%;left:50%;transform:translateX(-50%)}
+.e{right:7%;top:50%;transform:translateY(-50%)}
+.w{left:7%;top:50%;transform:translateY(-50%)}
 .radar-meta{display:flex;justify-content:space-between;gap:8px;padding:0 16px 15px}
 .chip{border:1px solid #6889bf;padding:8px 12px;background:#102b55;font-size:10px;border-radius:3px}
 .chip b{display:block;margin-top:5px;color:var(--green)}
@@ -2738,6 +2823,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .muted{color:var(--muted)}
 .position hr{border:0;border-top:1px solid #354d79;width:80%;margin:22px auto}
 .position strong{font-size:12px}
+.position-target{margin:12px 0 0;font-size:10px;letter-spacing:.08em}
 .performance{margin-top:12px}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .metrics strong{font-size:24px}
@@ -2791,7 +2877,10 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .metrics strong{font-size:22px}
 .radar-meta{padding:0 10px 14px}
 .chip{padding:8px;font-size:9px}}
-@media(prefers-reduced-motion:reduce){.sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .ring-progress{animation:none}.ring-progress,.radar-orbit,.radar-lead,.goal-end{transition:none}}
+@media(prefers-reduced-motion:reduce){
+  .sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .radar-close-spark,.radar.closed-win .radar-close-wave{animation:none}
+  .ring-progress,.radar-orbit,.radar-lead,.goal-end,.radar-core,.radar-signal,.radar-waiting,.radar-outcome{transition:none}
+}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2882,19 +2971,24 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span class="chip">LÍMITE DE ENTRADA <b id="entryLimit">60 ¢</b>
 </span>
 </div>
-<div class="radar paused" id="radar">
+<div class="radar paused waiting" id="radar">
 <div class="sweep" aria-hidden="true"></div>
-<span class="ring-progress" aria-hidden="true"></span>
+<span class="radar-ticks" aria-hidden="true"></span>
+<span class="radar-progress" aria-hidden="true">
+<span class="ring-progress"></span>
+<span class="radar-lead"></span>
+</span>
 <span class="radar-orbit" aria-hidden="true"></span>
-<span class="radar-lead" aria-hidden="true"></span>
+<span class="radar-close-wave" aria-hidden="true"></span>
+<span class="radar-close-spark" aria-hidden="true"></span>
 <span class="rnum n">00</span>
 <span class="rnum e">15</span>
 <span class="rnum s">30</span>
 <span class="rnum w">45</span>
 <div class="radar-core">
-<b id="radarSignal">ALPHA</b>
-<small id="radarMode">EDGE</small>
-<small class="radar-outcome" role="status"></small>
+<span class="radar-waiting" aria-hidden="true"><img class="radar-emblem" alt=""><small>ESPERANDO</small></span>
+<span class="radar-signal"><b id="radarSignal"></b><small>CONFIRMADA</small></span>
+<span class="radar-outcome" role="status"><span class="radar-outcome-title">CERRADA</span><small>CON GANANCIA</small></span>
 </div>
 </div>
 <div class="radar-meta">
@@ -2911,13 +3005,14 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="position">
 <div class="position-money">
 <div><span class="label">PAGÓ</span><div class="amount" id="positionPaid">$0.00</div></div>
-<div><span class="label">GANANCIA / PÉRDIDA ACTUAL</span><div class="amount" id="unrealized">—</div></div>
+<div><span class="label" id="positionResultLabel">GANANCIA / PÉRDIDA ACTUAL</span><div class="amount" id="unrealized">—</div></div>
 </div>
 <span class="muted" id="positionNote">Sin operaciones</span>
 <hr>
 <strong id="openContracts" hidden>0 CONTRATOS</strong>
 <hr>
 <strong class="gold" id="positionSide">SIN POSICIÓN</strong>
+<small class="position-target"><span class="muted">STOP PROFIT</span> <b class="gold" id="positionTarget">—</b></small>
 </div>
 </article>
 </div>
@@ -3160,6 +3255,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 <script>
 const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('.radar-emblem').src=$('.jc-brand-logo').src;
 const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
 const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
@@ -3460,6 +3556,10 @@ function updateGoalRing(realized,goal){
   setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
   setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
 }
+function showRadarSignal(signal){
+  $('#radar').classList.toggle('waiting',!signal);
+  setText($('#radarSignal'),signal||'');
+}
 function showRadarProgress(progress){
   const radar=$('#radar');
   radar.classList.toggle('gaining',progress>0);
@@ -3491,7 +3591,7 @@ function recentWinningClose(snapshot,now){
   let latest=null;
   for(const [group,{pnl,closedAt}] of closedGroups){
     if(pnl>0&&now-closedAt>=0&&now-closedAt<8000&&(!latest||closedAt>latest.closedAt)){
-      latest={key:group+'@'+closedAt,closedAt};
+      latest={key:group+'@'+closedAt,closedAt,pnl};
     }
   }
   return latest;
@@ -3504,41 +3604,52 @@ function updateRadarPosition(snapshot,net,netAtTarget){
     : 0;
   showRadarProgress(progress);
   const radar=$('#radar');
-  const outcome=$('.radar-outcome');
   if(snapshot.execution_mode!=='live'){
     clearTimeout(radarFlashTimer);
     radar.classList.remove('closed-win');
-    setText(outcome,'');
-    return;
+    return null;
   }
   const close=recentWinningClose(snapshot,Date.now());
-  if(!close||close.key===lastRadarClose)return;
-  lastRadarClose=close.key;
-  clearTimeout(radarFlashTimer);
-  radar.classList.add('closed-win');
-  setText(outcome,'CERRADA CON GANANCIA');
-  radarFlashTimer=setTimeout(()=>{
-    radar.classList.remove('closed-win');
-    setText(outcome,'');
-  },1800);
+  if(close&&close.key!==lastRadarClose){
+    lastRadarClose=close.key;
+    clearTimeout(radarFlashTimer);
+    if(radar.classList.contains('closed-win')){
+      radar.classList.remove('closed-win');
+      // Restart the visual effect if a second close arrives before the first animation ends.
+      void radar.offsetWidth;
+    }
+    radar.classList.add('closed-win');
+    radarFlashTimer=setTimeout(()=>radar.classList.remove('closed-win'),1800);
+  }
+  return close;
 }
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
-let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
+let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
   hasTarget=hasTarget&&target>0&&target<=100;
   netAtTarget+=(target-p.entry)*p.quantity/100-fees;
 }
-updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
-setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));setText($('#unrealized'),marked?((net>0?'+':'')+money(net)):'—');$('#unrealized').style.color=marked&&s.positions.length?(net>0?'#34d399':net<0?'#f87171':'inherit'):'inherit';setText($('#positionNote'),s.positions.length?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
+const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
+const openPosition=s.positions[0];
+const closedPosition=openPosition?null:recentClose;
+const target=openPosition?.tp_pct??s.settings.take_profit_pct;
+setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
+setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
+setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
+setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
+setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
+$('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
+setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
+setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
@@ -3557,6 +3668,7 @@ function tick(){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
+    showRadarSignal(null);
     showRadarProgress(0);
   }
 }
