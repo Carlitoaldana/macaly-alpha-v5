@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v461_brain_port_1"
+SIGNAL_ENGINE_REVISION = "btc_signal_v461_without_ema_levels"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -327,10 +327,8 @@ def get_no_ask(market):
 
 # =========================================================
 # CEREBRO DE SEÑALES — portado de BTC Signal v4.6.1 (app_137)
-# Rutas de entrada, niveles/estructura, UT Bot, consistencia de
-# direcciones, confirmación/retención y filtro IA.
-# Código copiado tal cual del bot original; la ejecución, el riesgo y
-# Kalshi de este bot no se modifican.
+# Rutas de entrada, UT Bot, consistencia de direcciones,
+# confirmación/retención y filtro IA.
 # =========================================================
 def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
     """Directional persistence / exhaustion in comparable ATR units.
@@ -369,10 +367,10 @@ def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
 def _entry_route_checks(sig, seconds_left):
     """Evaluate both sides from the same evidence; shared by engine and UI."""
     required = ("rsi", "rsi3", "adx3", "vwap_atr", "macd1", "macd3",
-                "vol_ratio", "mom3", "target_atr", "price_ema9_atr")
+                "vol_ratio", "mom3", "target_atr")
     if sig.get("data_valid") is False or any(_plan_number(sig.get(k)) is None for k in required):
         return {"valid":False, "sides":{}, "noise_ok":False}
-    r1,r3,adx,vw,m1,m3,vol,mom,cushion,live_ema = (float(sig[k]) for k in required)
+    r1,r3,adx,vw,m1,m3,vol,mom,cushion = (float(sig[k]) for k in required)
     d3 = sig.get("trend3")
     impulse = sig.get("impulse_internal") or {}
     noise_ok = not (abs(vw)<.18 and (sig.get("distance") is None or abs(cushion)<.22) and adx<20)
@@ -383,7 +381,6 @@ def _entry_route_checks(sig, seconds_left):
         strength = float(impulse.get("up" if up else "down", 0))
         reliable = bool(impulse.get("reliable"))
         current = [
-            ("EMA de 1 minuto y precio actual a favor", sig.get("ema") == ("BULL" if up else "BEAR") and live_ema*sign>0),
             ("RSI y momentum actuales a favor", (r1>=53 if up else r1<=47) and mom*sign>=.025),
             ("MACD de 1 minuto y VWAP a favor", m1*sign>0 and vw*sign>=.03),
             ("Impulso actual sin agotamiento detectado", not exhausted),
@@ -423,7 +420,7 @@ def _entry_route_checks(sig, seconds_left):
         flow_ok = flow.get("direction")==side and flow.get("valid",False)
         routes.append(("FLUJO + IMPULSO", [
             ("Flujo agresor significativo a favor", flow_ok),
-            ("RSI, MACD y precio actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0 and live_ema*sign>0),
+            ("RSI y MACD actuales a favor", (r1>=50 if up else r1<=50) and m1*sign>0),
             ("Momentum y VWAP a favor", mom*sign>=.012 and vw*sign>=-.04),
             ("Tendencia de 3 minutos compatible o momentum reforzado", d3 != other or mom * sign >= .025),
             ("Impulso fiable sin agotamiento", reliable and not exhausted),
@@ -444,10 +441,6 @@ def _entry_route_checks(sig, seconds_left):
             ],
             "MACD de 3 minutos a favor": [("macd", "MACD 3m", m3 * sign > 0)],
             "Momentum de 3 minutos a favor": [("momentum", "momentum 3m", mom * sign > .015)],
-            "EMA de 1 minuto y precio actual a favor": [
-                ("trend", "EMA 1m", sig.get("ema") == ("BULL" if up else "BEAR")),
-                ("price_ema", "precio respecto a EMA9", live_ema * sign > 0),
-            ],
             "RSI y momentum actuales a favor": [
                 ("oscillator", "RSI 1m", r1 >= 53 if up else r1 <= 47),
                 ("momentum", "momentum 3m", mom * sign >= .025),
@@ -482,177 +475,6 @@ def _entry_route_checks(sig, seconds_left):
             sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
-
-def _structure_context(df, price, atr, rvol):
-    """Same previous-20-candle levels used by the chart; no look-ahead.
-
-    Distinguish confirmed breaks from rejection, rather than treating every
-    touch of a level as a reversal. ATR scales the comparison to volatility.
-    """
-    candles = df.tail(22)
-    if len(candles) < 21:
-        return {"available": False, "support": None, "resistance": None,
-                "up_blocked": False, "down_blocked": False, "event": "INSUFFICIENT_DATA"}
-    prior = candles.iloc[-21:-1]
-    last = candles.iloc[-1]
-    support = float(prior["low"].min())
-    resistance = float(prior["high"].max())
-    op, hi, lo, close = (float(last[k]) for k in ("open", "high", "low", "close"))
-    span = max(hi-lo, 1e-9)
-    body = abs(close-op)
-    upper_wick = hi-max(op, close)
-    lower_wick = min(op, close)-lo
-    # Rejection requires a level test and a meaningful counter-direction candle.
-    rejection_up = (hi >= resistance and close < resistance and close < op
-                    and upper_wick >= body * 0.7 and upper_wick/span >= .25)
-    rejection_down = (lo <= support and close > support and close > op
-                      and lower_wick >= body * 0.7 and lower_wick/span >= .25)
-    # Confirmed continuation requires closing beyond the level with a body
-    # in the breakout direction and volume or a meaningful ATR-sized body.
-    break_up = (close > resistance and close > op and
-                (rvol >= 1.15 or body >= atr*.45))
-    break_down = (close < support and close < op and
-                  (rvol >= 1.15 or body >= atr*.45))
-    # Near a boundary without breakout confirmation, do not chase into it
-    # when the last candle is already turning against the proposed entry.
-    near_resistance = 0 <= resistance-price <= atr*.45
-    near_support = 0 <= price-support <= atr*.45
-    up_blocked = bool(rejection_up or (near_resistance and close < op and not break_up))
-    down_blocked = bool(rejection_down or (near_support and close > op and not break_down))
-    event = ("RESISTANCE_REJECTION" if rejection_up else
-             "SUPPORT_REJECTION" if rejection_down else
-             "BREAKOUT_UP" if break_up else "BREAKOUT_DOWN" if break_down else
-             "NEAR_RESISTANCE" if near_resistance else
-             "NEAR_SUPPORT" if near_support else "NONE")
-    return {"available": True, "support": support, "resistance": resistance,
-            "up_blocked": up_blocked, "down_blocked": down_blocked,
-            "break_up": bool(break_up), "break_down": bool(break_down),
-            "event": event}
-
-def _level_decision_context(df, price, atr, seconds_left, target, mom3, rsi, rvol, whale):
-    """Unified price-structure decision for the OFFICIAL signal only.
-
-    Look for repeatedly tested zones, current rejection/continuation, and the
-    remaining time relative to target distance. No fixed BTC dollar limits.
-    """
-    ctx = {"event":"NONE", "veto":None, "reversal":None,
-           "support":None, "resistance":None, "breakout":None}
-    if len(df) < 26 or not np.isfinite(atr) or atr <= 0:
-        return ctx
-    past = df.iloc[-65:-3]
-    recent = df.iloc[-3:]
-    if len(past) < 20:
-        return ctx
-    support = float(past["low"].min())
-    resistance = float(past["high"].max())
-    tol = float(atr) * .40
-    upper_tests = int((past["high"] >= resistance-tol).sum())
-    lower_tests = int((past["low"] <= support+tol).sum())
-    latest = recent.iloc[-1]
-    previous = recent.iloc[-2]
-    close = float(latest["close"])
-    prev_close = float(previous["close"])
-    op = float(latest["open"])
-    hi = float(latest["high"])
-    lo = float(latest["low"])
-    volume_ok = bool(rvol >= 1.05)
-    whale = whale if isinstance(whale,dict) else {}
-    buy = float(whale.get("buy30") or 0)
-    sell = float(whale.get("sell30") or 0)
-    bearish_pressure = mom3 < 0 and (rsi < 52 or sell > buy)
-    bullish_pressure = mom3 > 0 and (rsi > 48 or buy > sell)
-    # Breakout confirmation uses direction, continuation and volume/impulse.
-    breakout_up = (close > resistance+tol and prev_close > resistance
-                   and close >= prev_close and (volume_ok or mom3 > .04))
-    breakout_down = (close < support-tol and prev_close < support
-                     and close <= prev_close and (volume_ok or mom3 < -.04))
-    ctx.update(support=support,resistance=resistance,
-               resistance_tests=upper_tests,support_tests=lower_tests)
-    if breakout_up:
-        ctx.update(event="BREAKOUT_UP",breakout="UP")
-        return ctx
-    if breakout_down:
-        ctx.update(event="BREAKOUT_DOWN",breakout="DOWN")
-        return ctx
-    # A rejection may begin with a wick, but requires a counter-move.
-    rejected_resistance = (upper_tests >= 2
-        and float(recent["high"].max()) >= resistance-tol
-        and close < resistance and close < prev_close and bearish_pressure)
-    rejected_support = (lower_tests >= 2
-        and float(recent["low"].min()) <= support+tol
-        and close > support and close > prev_close and bullish_pressure)
-    if rejected_resistance:
-        ctx.update(event="RESISTANCE_REJECTION",veto="UP",reversal="DOWN")
-    elif rejected_support:
-        ctx.update(event="SUPPORT_REJECTION",veto="DOWN",reversal="UP")
-    else:
-        # At an established boundary, don't chase an old trend into a new
-        # counter-direction candle; no automatic opposite signal.
-        if upper_tests >= 2 and resistance-tol <= price <= resistance+tol and close < op:
-            ctx.update(event="RESISTANCE_WARNING",veto="UP")
-        elif lower_tests >= 2 and support-tol <= price <= support+tol and close > op:
-            ctx.update(event="SUPPORT_WARNING",veto="DOWN")
-    # Close to settlement, countertrend calls need plausible target crossing.
-    # Use observed recent volatility, not a fixed dollar or seconds cutoff.
-    if ctx["reversal"] and seconds_left is not None and target is not None:
-        seconds = max(0.,float(seconds_left))
-        recent_speed = float(recent["close"].diff().abs().dropna().mean()) / 60.
-        travel = max(recent_speed, float(atr)/60.*.35) * seconds
-        distance = float(price)-float(target)
-        required = max(0.,distance) if ctx["reversal"]=="DOWN" else max(0.,-distance)
-        if seconds <= 0 or required > travel:
-            ctx["reversal"] = None
-            ctx["event"] += "_TARGET_UNREACHABLE"
-    return ctx
-
-OPENING_TARGET_LEVEL_MIN_DISTANCE_USD = 20.0
-
-def _opening_level_gate(df, price, atr, rvol, target=None):
-    """Opening protection based on the SAME previous 20 candles as the chart.
-
-    Block chasing a boundary, not a confirmed counter-direction rejection.
-    A verified break can authorize continuation. This is an opening-entry
-    gate, not a prohibition throughout the entire round.
-    """
-    result = {"blocked": ["UP", "DOWN"], "reason": "LEVEL_DATA_INSUFFICIENT",
-              "support": None, "resistance": None,
-              "break_up": False, "break_down": False}
-    if (df is None or len(df) < 21 or price is None or target is None
-            or not np.isfinite(float(price)) or not np.isfinite(float(target))
-            or not np.isfinite(float(atr)) or float(atr) <= 0):
-        return result
-    ctx = _structure_context(df, float(price), float(atr), rvol)
-    if not ctx.get("available"):
-        return result
-    support, resistance = ctx["support"], ctx["resistance"]
-    width = float(atr) * .65
-    support_distance = abs(float(target) - support)
-    resistance_distance = abs(float(target) - resistance)
-    near_support = support_distance <= width
-    near_resistance = resistance_distance <= width
-    target_width = max(width, OPENING_TARGET_LEVEL_MIN_DISTANCE_USD)
-    first_signal_blocked = {}
-    if resistance_distance <= target_width and not (ctx["break_up"] and price > resistance):
-        first_signal_blocked["UP"] = "Target cerca de la resistencia · esperando ruptura alcista"
-    if support_distance <= target_width and not (ctx["break_down"] and price < support):
-        first_signal_blocked["DOWN"] = "Target cerca del soporte · esperando ruptura bajista"
-    blocked = []
-    if near_resistance and not ctx["break_up"]:
-        blocked.append("UP")
-    if near_support and not ctx["break_down"]:
-        blocked.append("DOWN")
-    # When the target is clear, a live approach to the boundary also requires
-    # rejection/breakout evidence before chasing through the level.
-    if abs(float(price)-resistance) <= width and not ctx["break_up"]:
-        blocked.append("UP")
-    if abs(float(price)-support) <= width and not ctx["break_down"]:
-        blocked.append("DOWN")
-    result.update(blocked=list(dict.fromkeys(blocked)),
-                  first_signal_blocked=first_signal_blocked,
-                  reason="OPENING_LEVEL_CAUTION" if blocked else "NONE",
-                  support=support, resistance=resistance,
-                  break_up=ctx["break_up"], break_down=ctx["break_down"])
-    return result
 
 def _chart_ut_markers(candles, atr_period=10, sensitivity=1.0):
     """UT Bot Alerts by QuantNomad, using regular candles and Wilder's ATR."""
@@ -728,9 +550,11 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
     def direction(row):
-        bull=(row["ema9"]>row["ema21"] and row["macd_hist"]>=0 and row["plus_di"]>=row["minus_di"])
-        bear=(row["ema9"]<row["ema21"] and row["macd_hist"]<=0 and row["minus_di"]>=row["plus_di"])
-        return "UP" if bull else "DOWN" if bear else "NEUTRAL"
+        bull = row["macd_hist"] >= 0 and row["plus_di"] >= row["minus_di"]
+        bear = row["macd_hist"] <= 0 and row["minus_di"] >= row["plus_di"]
+        if bull == bear:
+            return "NEUTRAL"
+        return "UP" if bull else "DOWN"
     d3,d5=direction(l3),direction(l5)
     atr=float(l1["atr"]) if pd.notna(l1["atr"]) and l1["atr"]>0 else max(price*.0005,1)
     distance=(price-target) if target is not None else None; distance_pct=(distance/target*100) if target else None
@@ -751,41 +575,10 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     route_input = {"ut_direction":ut_direction,"rsi":rsi1,"rsi3":rsi3,"adx3":adx3,"vwap_atr":vwap_atr,
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
-        "price_ema9_atr":(price-float(l1["ema9"]))/atr,
-        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
-    # One coherent structure evaluation, shared by all official entry routes.
-    # PRESEÑAL is computed separately and is not modified.
-    structure = _structure_context(df, price, atr, rvol)
-    levels = _level_decision_context(
-        df, price, atr, seconds_left, target, mom3, rsi1, rvol, whale)
-    structure["level_decision"] = levels
-    if levels["veto"] in ("UP", "DOWN"):
-        eligible[levels["veto"]] = []
-    if levels["reversal"] in ("UP", "DOWN"):
-        side = levels["reversal"]
-        opposite = "DOWN" if side == "UP" else "UP"
-        if not eligible[opposite]:
-            eligible[side].append({
-                "name": "RECHAZO ESTRUCTURAL CONFIRMADO",
-                "checks": [("Nivel probado previamente", True),
-                           ("Rechazo y presión actual", True),
-                           ("Tiempo y distancia al target compatibles", True)],
-                "met": 3, "total": 3, "complete": True})
-    # Preserve chart-level protection; confirmed breakouts may pass it.
-    if structure["up_blocked"] and levels["breakout"] != "UP":
-        eligible["UP"] = []
-    if structure["down_blocked"] and levels["breakout"] != "DOWN":
-        eligible["DOWN"] = []
-    # Mandatory boundary gate on the OFFICIAL entry candidate, independent
-    # of route scoring or EMA momentum. Presignal is untouched.
-    opening_levels = _opening_level_gate(df, price, atr, rvol, target)
-    structure["opening_level_gate"] = opening_levels
-    for blocked_side in opening_levels["blocked"]:
-        eligible[blocked_side] = []
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
     selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
@@ -804,7 +597,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"ut_direction":ut_direction,"ut_replaced":selected.get("ut_replaced") if selected else None,"macd1":float(l1["macd_hist"])}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -845,9 +638,6 @@ def _direction_evidence(signal):
     if not isinstance(signal, dict) or signal.get("data_valid") is False:
         return {}
     families = {}
-    ema = signal.get("ema")
-    if ema in ("BULL", "BEAR"):
-        families["trend"] = "UP" if ema == "BULL" else "DOWN"
     trend = signal.get("trend3")
     if trend in ("UP", "DOWN"):
         families["structure"] = trend
@@ -871,7 +661,7 @@ def _direction_consistent(candidate, signal, active=None):
     if (signal or {}).get("ut_direction") == candidate:
         # When UT substitutes a directional family, count it once in its place.
         replaced = signal.get("ut_replaced")
-        if replaced in ("trend", "structure", "oscillator", "momentum"):
+        if replaced in ("structure", "oscillator", "momentum"):
             families.pop(replaced, None)
         families["ut"] = candidate
     agree = sum(v == candidate for v in families.values())
@@ -917,17 +707,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     # evidence contradicts it. Keep the active signal while reassessing.
     if candidate in ("UP", "DOWN") and not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
-    level_gate = ((signal or {}).get("structure_internal") or {}).get("opening_level_gate") or {}
-    level_wait = level_gate.get("first_signal_blocked", {}).get(candidate)
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
-    # Opening-only veto. Once the round has a confirmed first direction,
-    # subsequent retention/reversal is governed by its separate checks.
-    if state.get("first_direction") not in ("UP", "DOWN"):
-        if level_wait:
-            state["opening_conflict"] = level_wait
-            candidate = None
-        elif candidate in level_gate.get("blocked", ["UP", "DOWN"]):
-            candidate = None
 
     # Recalcular el cierre aquí: las consultas de red pueden agotar el contador.
     closed = seconds_left is not None and seconds_left <= 0
@@ -1099,6 +879,7 @@ def _shadow_capture(ticker, sig, target, seconds_left):
             except (TypeError, ValueError, OverflowError):
                 return None
         features = {name: safe_float(sig.get(name)) for name in SHADOW_FEATURES}
+        features["engine_revision"] = SIGNAL_ENGINE_REVISION
         with _ai_connect() as conn:
             conn.execute("""INSERT INTO snapshots
                 (ticker, observed_at, seconds_left, btc_price, target, candidate, features_json)
@@ -1198,6 +979,9 @@ def _ai_official_training_rows():
                 features = json.loads(features_json)
             except (TypeError, ValueError):
                 continue
+            # Las rondas anteriores se seleccionaron con las reglas antiguas.
+            if not isinstance(features, dict) or features.get("engine_revision") != SIGNAL_ENGINE_REVISION:
+                continue
             out.append((_ai_feature_vector(features, candidate), 1.0 if won else 0.0, observed_at))
         return out
     except (sqlite3.Error, OSError, TypeError, ValueError):
@@ -1280,7 +1064,7 @@ def _apply_ai_signal_gate(sig):
     return sig
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
-    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas + niveles + UT + filtro IA)."""
+    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas + UT + filtro IA)."""
     ut_direction = _round_ut_direction(df, ut_live_price, market)
     sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
                                        ut_direction=ut_direction)
@@ -1295,7 +1079,7 @@ def _execution_signal(df, target, seconds_left, live_price, source, market=None,
     return sig
 
 
-engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_structure_context', '_level_decision_context', '_opening_level_gate', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_apply_ai_signal_gate', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
+engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_apply_ai_signal_gate', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
 import csv
 import hashlib
 import hmac
@@ -1731,7 +1515,7 @@ class Bot:
         if reason:
             self._close(p,price,reason)
 
-    def enter(self,market,book,side,remaining,signal=None):
+    def enter(self,market,book,side,remaining,*,signal,signal_at):
         if not isinstance(self,ConnectedBot):
             return 'Lectura activa · conecta una cuenta solo para operar en real.'
         s=self.settings
@@ -1739,10 +1523,8 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        # La dirección de compra es la primera señal registrada de la ronda.
-        # El cerebro puede cambiar su señal activa sin cambiar ni bloquear esta entrada.
-        # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
-        routes = None
+        if signal.get('candidate') != side or not engine._direction_consistent(side,signal,side):
+            return 'Esperando que la lectura actual respalde la señal confirmada.'
         if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
             return 'Libro atrasado; esperando datos actuales.'
         actual=engine.get_seconds_remaining(market)
@@ -1766,7 +1548,7 @@ class Bot:
         fee=quantity*entry_fee_rate/100
         cost=price*quantity/100+fee
         if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
-        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
+        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,signal_at)
 
     def _execute_entry(self, *args, **kwargs):
         raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
@@ -1838,7 +1620,6 @@ class Bot:
                 if book is not None and p['ticker']==market['ticker']:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
-            buy_side=state.get('first_direction')
             if book_message:
                 message=book_message
             elif had_position:
@@ -1847,7 +1628,7 @@ class Bot:
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
             else:
                 try:
-                    message=self.enter(market,book,buy_side,remaining,signal=sig)
+                    message=self.enter(market,book,active,remaining,signal=sig,signal_at=signal_at)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
@@ -1857,8 +1638,8 @@ class Bot:
                         self.event('ERROR DE ENTRADA',message[:400])
             if not self.positions() and self.close_requested:
                 self.close_requested=False
-            if buy_side is None and not had_position and not book_message:
-                message=state.get('opening_conflict') or 'Esperando primera señal confirmada de la ronda.'
+            if active is None and not had_position and not book_message:
+                message=state.get('opening_conflict') or 'Esperando señal confirmada de la ronda.'
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -1923,9 +1704,7 @@ class KalshiAccount:
         if environment not in self.BASES:raise ValueError('Selecciona REAL para conectar tu cuenta de Kalshi.')
         if not isinstance(key_id,str) or not key_id.strip() or len(key_id)>200:raise ValueError('API Key ID inválido.')
         if not isinstance(pem,str) or not pem.strip() or len(pem)>16000:raise ValueError('Clave PEM inválida.')
-        # Accept escaped line breaks in pasted PEMs as well as ordinary multiline text.
-        pem = pem.replace(r'\r\n', '\n').replace(r'\n', '\n').strip()
-        try:self._key=serialization.load_pem_private_key(pem.encode(),password=None)
+        try:self._key=serialization.load_pem_private_key(pem.strip().encode(),password=None)
         except Exception:raise ValueError('La clave privada no es un PEM válido sin contraseña.') from None
         if not isinstance(self._key,(rsa.RSAPrivateKey,ed25519.Ed25519PrivateKey)):raise ValueError('La API requiere RSA o Ed25519.')
         self.environment=environment;self._key_id=key_id.strip();self._transport=transport
@@ -2338,7 +2117,7 @@ class ConnectedBot(Bot):
             else:
                 self.put('martingale_level',level+1)
 
-    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
+    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,signal_at):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
         progression=self.martingale_plan()
@@ -2363,6 +2142,8 @@ class ConnectedBot(Bot):
         if access_allowed is not None and not access_allowed():
             self.running = False
             return 'Acceso inactivo. Entradas pausadas.'
+        if time.monotonic() - signal_at > 5 or engine.get_seconds_remaining(market) <= 0:
+            return 'La señal venció durante la consulta; esperando una lectura actual.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
@@ -2631,7 +2412,7 @@ button,input,select{font:inherit}
 button{cursor:pointer;color:var(--text);border:1px solid #7790c8;background:linear-gradient(#294c94,#142958);border-radius:5px;padding:10px 14px}
 button:hover{filter:brightness(1.25)}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
-.app{max-width:1600px;margin:auto;display:grid;grid-template-columns:190px minmax(0,1fr);padding:12px;gap:14px}
+.app{max-width:1600px;margin:auto;display:grid;grid-template-columns:190px minmax(0,1fr);min-height:100vh;padding:12px;gap:14px}
 .sidebar{border:1px solid #6176a6;background:linear-gradient(135deg,#142753,#080e23);padding:18px 10px;display:flex;flex-direction:column;gap:8px;box-shadow:inset 0 0 20px #263d6f}
 .brand{text-align:center;color:var(--gold);font-size:23px;font-weight:900;letter-spacing:1px}
 .jc-brand-logo{display:block;width:156px;max-width:100%;height:auto;margin:0 auto;object-fit:contain}
@@ -2643,52 +2424,9 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .nav button{text-align:left;text-transform:uppercase;font-weight:700;font-size:11px;padding:12px 10px}
 .nav button.active{color:var(--gold);border-color:var(--gold);background:linear-gradient(100deg,#5a492a,#1e2540)}
 .nav button span{color:#90a9da;display:inline-block;width:24px}
-@property --ring-progress{syntax:"<percentage>";inherits:true;initial-value:0%}
-.mini-radar{position:relative;isolation:isolate;width:112px;max-width:100%;aspect-ratio:1;border-radius:50%;margin:30px auto 10px;padding:11px;display:grid;align-content:center;justify-items:center;gap:3px;text-align:center;background:radial-gradient(circle,#15295a,#08172e);box-shadow:0 0 24px #183a7e;--ring-color:var(--gold)}
-.mini-radar strong{color:var(--ring-color);font-size:24px;line-height:1;font-variant-numeric:tabular-nums}
-.mini-radar small{color:var(--muted);font-size:8px;line-height:1.2}
-.goal-amount{font-size:10px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;min-width:0}
-.mini-radar .ring-progress{
-  inset:2px;
-  background:conic-gradient(var(--ring-color) var(--ring-progress),#305181 var(--ring-progress));
-  mask:radial-gradient(farthest-side,transparent calc(100% - 7px),#000 calc(100% - 6px));
-}
-.goal-ticks,.goal-start,.goal-end,.goal-orbit{
-  position:absolute;border-radius:50%;pointer-events:none;
-}
-.goal-ticks{inset:-8px}
-.goal-ticks::before,.goal-ticks::after,.goal-orbit::before,.goal-orbit::after,
-.goal-start::before,.goal-end::before{content:"";position:absolute}
-.goal-ticks::before{
-  inset:3px;border-radius:50%;
-  background:repeating-conic-gradient(from 8deg,#7198d4a0 0deg 1.2deg,transparent 1.2deg 20deg);
-  mask:radial-gradient(farthest-side,transparent calc(100% - 3px),#000 calc(100% - 2px));
-}
-.goal-ticks::after{
-  inset:0;border-radius:50%;
-  background:repeating-conic-gradient(from 44deg,#dbe8f6 0deg 1.8deg,transparent 1.8deg 90deg);
-  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
-}
-.goal-start,.goal-end{inset:2px;opacity:0}
-.goal-end{transform:rotate(var(--goal-angle,0deg));transition:transform .55s ease-out}
-.goal-start::before,.goal-end::before{
-  top:0;left:50%;width:7px;height:7px;transform:translateX(-50%);border-radius:50%;
-  background:var(--ring-color);
-}
-.mini-radar.goal-in-progress :is(.goal-start,.goal-end){opacity:1}
-.goal-orbit{inset:-11px;animation:sweep 6.5s linear infinite}
-.goal-orbit::before{
-  inset:0;border-radius:50%;
-  background:conic-gradient(transparent 0deg 285deg,#b7783300 292deg,#dd964f66 316deg,#ffc65f 341deg,#fff1b8 360deg);
-  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
-}
-.goal-orbit::after{
-  top:0;left:50%;width:9px;height:5px;transform:translateX(-50%);border-radius:50%;
-  background:#fff1c2;box-shadow:0 0 7px 2px #ffc75f88;
-}
-.mini-radar.goal-reached{--ring-color:var(--green);animation:goal-flash 1.2s ease-out}
-.mini-radar.goal-reached small{color:var(--green)}
-@keyframes goal-flash{50%{box-shadow:0 0 24px #56e9b698}}
+.mini-radar{width:110px;height:110px;border:2px solid var(--gold);border-radius:50%;margin:30px auto 10px;display:grid;place-content:center;background:repeating-radial-gradient(circle,#15295a 0 20px,#476899 21px 22px);box-shadow:0 0 30px #183a7e}
+.mini-radar strong{color:var(--gold);font-size:25px;text-align:center}
+.mini-radar small{text-align:center;font-size:9px}
 .sidebar footer{margin-top:auto;border-top:1px solid #354975;padding-top:18px;color:var(--muted);font-size:10px;line-height:1.8}
 .topbar{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--gold);background:linear-gradient(100deg,#234483,#131e3d);padding:13px 18px;gap:14px;border-radius:5px;box-shadow:0 4px 15px #020612}
 .topbar small,.label{font-size:9px;letter-spacing:1px;color:var(--muted);display:block;margin-bottom:6px}
@@ -2702,121 +2440,21 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .summary{display:grid;grid-template-columns:minmax(0,1fr) 240px;gap:12px}
 .radar-panel{text-align:center;position:relative}
 .radar-sub{font-size:10px;color:var(--muted);margin:10px}
-/* Session radar: the outer track follows the open position; the inner sweep shows market activity. */
-.radar{
-  position:relative;isolation:isolate;container-type:inline-size;width:min(340px,76%);aspect-ratio:1;
-  margin:25px auto;border:1px solid #416394;border-radius:50%;
-  background:radial-gradient(circle,
-    transparent 37%,#36577e 37.3% 37.75%,transparent 38% 54%,
-    #36577e 54.3% 54.75%,transparent 55% 65%,#456991 65.3% 65.7%,transparent 66%),
-    radial-gradient(circle,#0a1b38,#08152e 76%);
-  box-shadow:0 0 0 5px #0a1630,0 0 0 6px #345782,0 0 22px #12466d55;
-}
-.radar::before,.radar::after{content:"";position:absolute;background:#5d81b147;pointer-events:none}
-.radar::before{width:1px;height:100%;left:50%}
-.radar::after{height:1px;width:100%;top:50%;left:0}
-.sweep{
-  position:absolute;inset:2px;border-radius:50%;pointer-events:none;mix-blend-mode:screen;
-  background:conic-gradient(transparent 0deg 290deg,#219bb21a 305deg,#36c3d055 351deg,#77e5e977 359deg,transparent 360deg);
-  animation:sweep 12s linear infinite;
-}
+.radar{position:relative;margin:25px auto;width:min(340px,76%);aspect-ratio:1;border-radius:50%;border:2px solid var(--gold);background:repeating-radial-gradient(circle,transparent 0 17%,#6985b3 17.4% 17.8%,transparent 18.2% 23%),conic-gradient(from 275deg,#1ca4bd77,transparent 60deg),radial-gradient(circle,#18316b,#08172e);box-shadow:0 0 0 6px #09142b,0 0 0 7px #5b78ab,0 0 30px #0e6abc66}
+.radar:before,.radar:after{content:'';position:absolute;background:#708bb565}
+.radar:before{width:1px;height:100%;left:50%}
+.radar:after{height:1px;width:100%;top:50%;left:0}
+.sweep{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from 0deg,transparent 290deg,#34d7cd22 330deg,#9fffea99 359deg,transparent 360deg);animation:sweep 12s linear infinite}
 .radar.paused .sweep{animation-play-state:paused}
-.radar-ticks,.radar-progress,.radar-orbit,.radar-lead,.radar-close-wave{
-  position:absolute;border-radius:50%;pointer-events:none;
-}
-.radar-ticks{
-  inset:-9px;
-  background:repeating-conic-gradient(from 0deg,#7da4d39c 0deg .55deg,transparent .55deg 15deg);
-  mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));
-}
-.ring-progress{position:absolute;border-radius:50%;pointer-events:none}
-.ring-progress{inset:0;background:conic-gradient(var(--ring-color) var(--ring-progress),#41639988 var(--ring-progress));mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));transition:--ring-progress .55s ease-out,opacity .25s ease-out}
-.radar-progress{inset:-3px;z-index:3;filter:drop-shadow(0 0 4px #59ecc99e)}
-.radar .ring-progress{
-  --ring-color:#73f4d4;inset:0;opacity:0;
-  background:conic-gradient(var(--ring-color) var(--ring-progress),transparent var(--ring-progress));
-  mask:radial-gradient(farthest-side,transparent calc(100% - 5px),#000 calc(100% - 4px));
-}
-.radar.gaining .ring-progress,.radar.closed-win .ring-progress{opacity:1}
-.radar-lead{inset:0;opacity:0;transform:rotate(var(--radar-angle,0deg));transition:transform .55s ease-out,opacity .25s ease-out}
-.radar-lead::before,.radar-progress::before,.radar-orbit::before,.radar-orbit::after{content:"";position:absolute}
-.radar-lead::before,.radar-progress::before{
-  top:2.5px;left:50%;width:5px;height:5px;border-radius:50%;
-  transform:translate(-50%,-50%);background:#c6fff0;
-}
-.radar-lead::before{width:6px;height:6px;box-shadow:0 0 6px 2px #5bf3bab3}
-.radar-progress::before{opacity:0;background:#73f4d4}
-.radar.gaining .radar-lead,.radar.gaining .radar-progress::before{opacity:1}
-.radar.closed-win .radar-lead,.radar.closed-win .radar-progress::before{opacity:0}
-.radar-orbit{inset:-3px;z-index:3;animation:sweep 7s linear infinite;transition:opacity .25s ease-out}
-.radar-orbit::before{
-  inset:0;border-radius:50%;
-  background:conic-gradient(transparent 0deg 301deg,#c9914100 304deg,#d9ac5a55 321deg,#ffd785 350deg,#fff4d1 360deg);
-  mask:radial-gradient(farthest-side,transparent calc(100% - 4px),#000 calc(100% - 3px));
-}
-.radar-orbit::after{
-  top:2px;left:50%;width:7px;height:5px;border-radius:50%;transform:translate(-50%,-50%);
-  background:#fff4d1;box-shadow:0 0 9px 3px #ffc96e88;
-}
-.radar.gaining .radar-orbit,.radar.closed-win .radar-orbit{opacity:0}
-.radar.closed-win .ring-progress{--ring-progress:100%;transition:none}
-.radar-close-wave{
-  inset:-3px;border:1px solid #9effe5;box-shadow:0 0 10px #55f4bd88;
-  opacity:0;z-index:4;
-}
-.radar-close-spark{
-  position:absolute;top:0;left:50%;width:54px;height:54px;width:16cqw;height:16cqw;
-  z-index:5;opacity:0;pointer-events:none;transform:translate(-50%,-50%);
-  filter:drop-shadow(0 0 8px #68ffcf) drop-shadow(0 0 10px #68ffcf80);
-}
-.radar-close-spark::before,.radar-close-spark::after{content:"";position:absolute}
-.radar-close-spark::before{
-  inset:0;background:#d2fff0;
-  clip-path:polygon(50% 0%,55% 38%,81% 19%,62% 45%,100% 50%,62% 55%,81% 81%,55% 62%,
-    50% 100%,45% 62%,19% 81%,38% 55%,0% 50%,38% 45%,19% 19%,45% 38%);
-}
-.radar-close-spark::after{inset:40%;border-radius:50%;background:#f2fff9}
-.radar.closed-win .radar-close-spark{animation:radar-close-spark .9s ease-out both}
-.radar.closed-win .radar-close-wave{animation:radar-close-wave .82s ease-out both}
-@keyframes radar-close-spark{
-  0%{opacity:0;transform:translate(-50%,-50%) scale(.25)}
-  25%{opacity:1;transform:translate(-50%,-50%) scale(1)}
-  100%{opacity:0;transform:translate(-50%,-50%) scale(.45)}
-}
-@keyframes radar-close-wave{
-  0%{opacity:0;transform:scale(1)}
-  21%{opacity:.82}
-  100%{opacity:0;transform:scale(1.17)}
-}
 @keyframes sweep{to{transform:rotate(360deg)}}
-.radar-core{
-  position:absolute;inset:32%;border:1px solid #799bc7;border-radius:50%;z-index:2;
-  display:grid;place-items:center;text-align:center;
-  background:radial-gradient(circle,#101f3e,#091630);transition:background .25s,border-color .25s;
-}
-.radar-signal,.radar-waiting,.radar-outcome{
-  position:absolute;inset:0;display:grid;place-content:center;justify-items:center;
-  opacity:0;visibility:hidden;transition:opacity .26s ease,visibility .26s ease;
-}
-.radar-signal b{font-size:18px;font-size:clamp(14px,5.7cqw,23px);line-height:1;color:#edf6ff}
-.radar-core small{font-size:8px;font-size:clamp(6px,2.6cqw,10px);line-height:1.2}
-.radar-signal small{margin-top:5px;color:#b6cbe8;letter-spacing:.09em}
-.radar.waiting:not(.closed-win) .radar-core{background:transparent;border-color:transparent}
-.radar.waiting:not(.closed-win) .radar-waiting,
-.radar:not(.waiting):not(.closed-win) .radar-signal,
-.radar.closed-win .radar-outcome{opacity:1;visibility:visible}
-.radar-waiting img{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}
-.radar-waiting small{
-  position:absolute;top:calc(100% + 8px);left:50%;width:max-content;
-  transform:translateX(-50%);color:#dceaff;letter-spacing:.2em;text-shadow:0 1px 5px #030b1e;
-}
-.radar-outcome{gap:4px;color:#80f4d6}
-.radar-outcome-title{font-size:12px;font-size:clamp(9px,4.05cqw,15px);font-weight:700;line-height:1}
-.rnum{position:absolute;color:#dbe5ff;font-size:10px;line-height:1;z-index:3;font-variant-numeric:tabular-nums}
-.n{top:7%;left:50%;transform:translateX(-50%)}
-.s{bottom:7%;left:50%;transform:translateX(-50%)}
-.e{right:7%;top:50%;transform:translateY(-50%)}
-.w{left:7%;top:50%;transform:translateY(-50%)}
+.radar-core{position:absolute;inset:35%;border:1px solid var(--gold);border-radius:50%;background:radial-gradient(#1a335c,#080d1e);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:2;box-shadow:0 0 25px #071327}
+.radar-core b{font-size:clamp(14px,2.3vw,25px);color:var(--gold);letter-spacing:1px}
+.radar-core small{font-size:9px;letter-spacing:2px}
+.rnum{position:absolute;color:#dbe5ff;font-size:10px;z-index:3}
+.n{top:8px;left:48%}
+.s{bottom:8px;left:48%}
+.e{right:8px;top:48%}
+.w{left:8px;top:48%}
 .radar-meta{display:flex;justify-content:space-between;gap:8px;padding:0 16px 15px}
 .chip{border:1px solid #6889bf;padding:8px 12px;background:#102b55;font-size:10px;border-radius:3px}
 .chip b{display:block;margin-top:5px;color:var(--green)}
@@ -2825,7 +2463,6 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .muted{color:var(--muted)}
 .position hr{border:0;border-top:1px solid #354d79;width:80%;margin:22px auto}
 .position strong{font-size:12px}
-.position-target{margin:12px 0 0;font-size:10px;letter-spacing:.08em}
 .performance{margin-top:12px}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .metrics strong{font-size:24px}
@@ -2861,7 +2498,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .position .amount{font-size:30px}
 .settings-grid{grid-template-columns:1fr}
 .metrics{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:600px){.app{display:block;min-height:100vh;padding:8px}
+@media(max-width:600px){.app{display:block;padding:8px}
 .sidebar{padding:10px;margin-bottom:10px}
 .brand{font-size:19px}
 .side-state,.mini-radar,.sidebar footer{display:none}
@@ -2879,10 +2516,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 .metrics strong{font-size:22px}
 .radar-meta{padding:0 10px 14px}
 .chip{padding:8px;font-size:9px}}
-@media(prefers-reduced-motion:reduce){
-  .sweep,.radar-orbit,.goal-orbit,.mini-radar.goal-reached,.radar.closed-win .radar-close-spark,.radar.closed-win .radar-close-wave{animation:none}
-  .ring-progress,.radar-orbit,.radar-lead,.goal-end,.radar-core,.radar-signal,.radar-waiting,.radar-outcome{transition:none}
-}
+@media(prefers-reduced-motion:reduce){.sweep{animation:none}}
 .price-chart{margin-top:12px}
 .price-chart h2{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .price-chart h2 span{color:var(--muted);text-transform:none;letter-spacing:0;font-weight:500}
@@ -2923,14 +2557,8 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span>⌁</span>Conexión</button>
 </nav>
 <div class="mini-radar">
-<span class="goal-ticks" aria-hidden="true"></span>
-<span class="ring-progress" aria-hidden="true"></span>
-<span class="goal-start" aria-hidden="true"></span>
-<span class="goal-end" aria-hidden="true"></span>
-<span class="goal-orbit" aria-hidden="true"></span>
 <strong>0%</strong>
-<span class="goal-amount" id="goalAmount"></span>
-<small id="goalStatus">OBJETIVO ACUMULADO</small>
+<small>OBJETIVO ACUMULADO</small>
 </div>
 <footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
@@ -2973,24 +2601,16 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span class="chip">LÍMITE DE ENTRADA <b id="entryLimit">60 ¢</b>
 </span>
 </div>
-<div class="radar paused waiting" id="radar">
-<div class="sweep" aria-hidden="true"></div>
-<span class="radar-ticks" aria-hidden="true"></span>
-<span class="radar-progress" aria-hidden="true">
-<span class="ring-progress"></span>
-<span class="radar-lead"></span>
-</span>
-<span class="radar-orbit" aria-hidden="true"></span>
-<span class="radar-close-wave" aria-hidden="true"></span>
-<span class="radar-close-spark" aria-hidden="true"></span>
+<div class="radar paused" id="radar">
+<div class="sweep">
+</div>
 <span class="rnum n">00</span>
 <span class="rnum e">15</span>
 <span class="rnum s">30</span>
 <span class="rnum w">45</span>
 <div class="radar-core">
-<span class="radar-waiting" aria-hidden="true"><img class="radar-emblem" alt=""><small>ESPERANDO</small></span>
-<span class="radar-signal"><b id="radarSignal"></b><small>CONFIRMADA</small></span>
-<span class="radar-outcome" role="status"><span class="radar-outcome-title">CERRADA</span><small>CON GANANCIA</small></span>
+<b id="radarSignal">ALPHA</b>
+<small id="radarMode">EDGE</small>
 </div>
 </div>
 <div class="radar-meta">
@@ -3007,14 +2627,13 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="position">
 <div class="position-money">
 <div><span class="label">PAGÓ</span><div class="amount" id="positionPaid">$0.00</div></div>
-<div><span class="label" id="positionResultLabel">GANANCIA / PÉRDIDA ACTUAL</span><div class="amount" id="unrealized">—</div></div>
+<div><span class="label">GANANCIA / PÉRDIDA ACTUAL</span><div class="amount" id="unrealized">—</div></div>
 </div>
 <span class="muted" id="positionNote">Sin operaciones</span>
 <hr>
 <strong id="openContracts" hidden>0 CONTRATOS</strong>
 <hr>
 <strong class="gold" id="positionSide">SIN POSICIÓN</strong>
-<small class="position-target"><span class="muted">STOP PROFIT</span> <b class="gold" id="positionTarget">—</b></small>
 </div>
 </article>
 </div>
@@ -3257,25 +2876,13 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 </div>
 <script>
 const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-$('.radar-emblem').src=$('.jc-brand-logo').src;
 const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
 const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
 let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
-const phoneLayout=window.matchMedia('(max-width:600px)');
-let lastHeight=0;
-function height(){
-  // The two-column panel must be able to shrink when its iframe is taller than its content.
-  const h=phoneLayout.matches
-    ? Math.max(650,document.documentElement.scrollHeight)
-    : Math.ceil($('.app').getBoundingClientRect().height);
-  if(h!==lastHeight){
-    lastHeight=h;
-    post('streamlit:setFrameHeight',{height:h});
-  }
-}
+let lastHeight=0;function height(){let h=Math.max(650,document.documentElement.scrollHeight);if(h!==lastHeight){lastHeight=h;post('streamlit:setFrameHeight',{height:h})}}
 function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hidden');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'),4500)}
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
@@ -3547,111 +3154,17 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
   }
 }
 new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
-function updateGoalRing(realized,goal){
-  const indicator=$('.mini-radar');
-  const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
-  indicator.style.setProperty('--ring-progress',progress+'%');
-  indicator.style.setProperty('--goal-angle',progress*3.6+'deg');
-  indicator.classList.toggle('goal-in-progress',progress>0&&progress<100);
-  indicator.classList.toggle('goal-reached',progress>=100);
-  setText($('.mini-radar strong'),(progress<100?Math.floor(progress):100)+'%');
-  setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
-  setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
-}
-function showRadarSignal(signal){
-  $('#radar').classList.toggle('waiting',!signal);
-  setText($('#radarSignal'),signal||'');
-}
-function showRadarProgress(progress){
-  const radar=$('#radar');
-  radar.classList.toggle('gaining',progress>0);
-  radar.style.setProperty('--ring-progress',progress+'%');
-  radar.style.setProperty('--radar-angle',progress*3.6+'deg');
-}
-function tradeGroup(trade){
-  // Partial fills keep the original entry evidence when the remaining row is split off.
-  try{
-    const entry=JSON.parse(trade.entry_evidence||'{}');
-    const order=entry?.client_order_id||entry?.order_id;
-    if(order)return 'entry:'+order;
-  }catch{}
-  return 'trade:'+trade.id;
-}
-function recentWinningClose(snapshot,now){
-  if(snapshot.execution_mode!=='live')return null;
-  const openGroups=new Set(snapshot.positions.map(tradeGroup));
-  const closedGroups=new Map();
-  for(const trade of snapshot.trades){
-    if(!trade.closed)continue;
-    const group=tradeGroup(trade);
-    if(openGroups.has(group))continue;
-    const summary=closedGroups.get(group)||{pnl:0,closedAt:0};
-    summary.pnl+=trade.pnl||0;
-    summary.closedAt=Math.max(summary.closedAt,Date.parse(trade.closed)||0);
-    closedGroups.set(group,summary);
-  }
-  let latest=null;
-  for(const [group,{pnl,closedAt}] of closedGroups){
-    if(pnl>0&&now-closedAt>=0&&now-closedAt<8000&&(!latest||closedAt>latest.closedAt)){
-      latest={key:group+'@'+closedAt,closedAt,pnl};
-    }
-  }
-  return latest;
-}
-let lastRadarClose=null,radarFlashTimer;
-function updateRadarPosition(snapshot,net,netAtTarget){
-  // A winning position gets a short green marker when no profitable target is set.
-  const progress=snapshot.positions.length&&net>0
-    ? (netAtTarget>0?Math.min(98,net/netAtTarget*100):10)
-    : 0;
-  showRadarProgress(progress);
-  const radar=$('#radar');
-  if(snapshot.execution_mode!=='live'){
-    clearTimeout(radarFlashTimer);
-    radar.classList.remove('closed-win');
-    return null;
-  }
-  const close=recentWinningClose(snapshot,Date.now());
-  if(close&&close.key!==lastRadarClose){
-    lastRadarClose=close.key;
-    clearTimeout(radarFlashTimer);
-    if(radar.classList.contains('closed-win')){
-      radar.classList.remove('closed-win');
-      // Restart the visual effect if a second close arrives before the first animation ends.
-      void radar.offsetWidth;
-    }
-    radar.classList.add('closed-win');
-    radarFlashTimer=setTimeout(()=>radar.classList.remove('closed-win'),1800);
-  }
-  return close;
-}
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);setText($('#radarSignal'),active||'ALPHA');setText($('#radarMode'),active?'CONFIRMADA':'ESPERANDO');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
-let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
-  net+=(value-p.entry*p.quantity)/100-fees;
-  const target=p.tp_pct??s.settings.take_profit_pct;
-  hasTarget=hasTarget&&target>0&&target<=100;
-  netAtTarget+=(target-p.entry)*p.quantity/100-fees;
-}
-const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
-const openPosition=s.positions[0];
-const closedPosition=openPosition?null:recentClose;
-const target=openPosition?.tp_pct??s.settings.take_profit_pct;
-setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
-setText($('#positionSide'),openPosition?.side||(closedPosition?'CERRADA CON GANANCIA':'SIN POSICIÓN'));
-setText($('#positionResultLabel'),closedPosition?'GANANCIA REALIZADA':'GANANCIA / PÉRDIDA ACTUAL');
-setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));
-setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
-$('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
-setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
-setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');setText($('.mini-radar strong'),progress.toFixed(0)+'%');
+let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');setText($('#positionSide'),s.positions[0]?.side||'SIN POSICIÓN');let net=0,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}net+=(value-p.entry*p.quantity)/100-p.entry_fee-s.settings.fee_cents_per_contract*p.quantity/100}
+setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.quantity/100+p.entry_fee,0)));setText($('#unrealized'),marked?((net>0?'+':'')+money(net)):'—');$('#unrealized').style.color=marked&&s.positions.length?(net>0?'#34d399':net<0?'#f87171':'inherit'):'inherit';setText($('#positionNote'),s.positions.length?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
@@ -3670,8 +3183,6 @@ function tick(){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
-    showRadarSignal(null);
-    showRadarProgress(0);
   }
 }
 const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
