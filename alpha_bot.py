@@ -1511,7 +1511,7 @@ class Bot:
         if reason:
             self._close(p,price,reason)
 
-    def enter(self,market,book,side,remaining,*,signal,signal_at):
+    def enter(self,market,book,side,remaining,signal=None):
         if not isinstance(self,ConnectedBot):
             return 'Lectura activa · conecta una cuenta solo para operar en real.'
         s=self.settings
@@ -1519,8 +1519,7 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        if signal.get('candidate') != side or not engine._direction_consistent(side,signal,side):
-            return 'Esperando que la lectura actual respalde la señal confirmada.'
+        routes = None
         if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
             return 'Libro atrasado; esperando datos actuales.'
         actual=engine.get_seconds_remaining(market)
@@ -1544,7 +1543,7 @@ class Bot:
         fee=quantity*entry_fee_rate/100
         cost=price*quantity/100+fee
         if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
-        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,signal_at)
+        return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
 
     def _execute_entry(self, *args, **kwargs):
         raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
@@ -1624,7 +1623,7 @@ class Bot:
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
             else:
                 try:
-                    message=self.enter(market,book,active,remaining,signal=sig,signal_at=signal_at)
+                    message=self.enter(market,book,active,remaining,signal=sig)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
@@ -2115,7 +2114,7 @@ class ConnectedBot(Bot):
             else:
                 self.put('martingale_level',level+1)
 
-    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,signal_at):
+    def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
         progression=self.martingale_plan()
@@ -2140,8 +2139,6 @@ class ConnectedBot(Bot):
         if access_allowed is not None and not access_allowed():
             self.running = False
             return 'Acceso inactivo. Entradas pausadas.'
-        if time.monotonic() - signal_at > 5 or engine.get_seconds_remaining(market) <= 0:
-            return 'La señal venció durante la consulta; esperando una lectura actual.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
