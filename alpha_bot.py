@@ -1923,7 +1923,9 @@ class KalshiAccount:
         if environment not in self.BASES:raise ValueError('Selecciona REAL para conectar tu cuenta de Kalshi.')
         if not isinstance(key_id,str) or not key_id.strip() or len(key_id)>200:raise ValueError('API Key ID inválido.')
         if not isinstance(pem,str) or not pem.strip() or len(pem)>16000:raise ValueError('Clave PEM inválida.')
-        try:self._key=serialization.load_pem_private_key(pem.strip().encode(),password=None)
+        # Accept escaped line breaks in pasted PEMs as well as ordinary multiline text.
+        pem = pem.replace(r'\r\n', '\n').replace(r'\n', '\n').strip()
+        try:self._key=serialization.load_pem_private_key(pem.encode(),password=None)
         except Exception:raise ValueError('La clave privada no es un PEM válido sin contraseña.') from None
         if not isinstance(self._key,(rsa.RSAPrivateKey,ed25519.Ed25519PrivateKey)):raise ValueError('La API requiere RSA o Ed25519.')
         self.environment=environment;self._key_id=key_id.strip();self._transport=transport
