@@ -3518,7 +3518,21 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     import tempfile
     if db_path is None:
         st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
-    st.markdown('<style>.block-container{padding:0!important;max-width:100%!important}header,footer{display:none!important}.stApp{background:#080e22}</style>',unsafe_allow_html=True)
+    st.markdown(
+        '''
+        <style>
+        .block-container{padding:0!important;max-width:100%!important}
+        header,footer{display:none!important}
+        .stApp{background:#080e22}
+        /* Keep the terminal visible at full opacity while Streamlit refreshes it. */
+        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal"]),
+        iframe[title$=".alpha_edge_terminal"] {
+            opacity:1!important;
+        }
+        </style>
+        ''',
+        unsafe_allow_html=True,
+    )
     try:
         bot=_shared_runtime_bot(db_path)
         bot.access_allowed = access_allowed
