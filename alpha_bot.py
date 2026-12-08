@@ -947,16 +947,9 @@ def round_price_chart(market, signal, previous):
 class MarketData:
     def __init__(self):
         self.candles = None
+        self.candle_at = 0
         self.market = None
         self.retry_at = 0
-        self._init_candle_refresh()
-
-    def _init_candle_refresh(self):
-        if not hasattr(self, '_candle_lock'):
-            self.candle_at = None
-            self._candle_refreshing = False
-            self._candle_error = None
-            self._candle_lock = threading.Lock()
 
     def get(self, path, params=None):
         if time.monotonic() < self.retry_at:
@@ -1016,43 +1009,7 @@ class MarketData:
         self.market_at = time.monotonic()
         return m
 
-    def _refresh_candles(self):
-        try:
-            candles = engine._fetch_current_btc_candles()
-        except Exception as exc:
-            with self._candle_lock:
-                self._candle_error = str(exc)
-        else:
-            with self._candle_lock:
-                self.candles = candles
-                self._candle_error = None
-        finally:
-            with self._candle_lock:
-                self.candle_at = time.monotonic()
-                self._candle_refreshing = False
-
-    def _candles_for_signal(self):
-        with self._candle_lock:
-            refresh_due = self.candle_at is None or time.monotonic() - self.candle_at >= 5
-            if refresh_due and not self._candle_refreshing:
-                worker = threading.Thread(
-                    target=self._refresh_candles, name='alpha-candles', daemon=True)
-                self._candle_refreshing = True
-                try:
-                    worker.start()
-                except RuntimeError:
-                    self._candle_refreshing = False
-                    raise
-            candles, error = self.candles, self._candle_error
-        if candles is None:
-            raise ValueError(error or 'Esperando primeras velas verificadas.')
-        age = (utcnow()-candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
-        if not -5 <= age <= 120:
-            raise ValueError('Velas atrasadas: ' + (error or 'esperando actualización.'))
-        return candles
-
     def signal(self, market):
-        candles = self._candles_for_signal()
         source = 'KALSHI LIVE'
         try:
             event = engine.get_event_ticker_from_market(market)
@@ -1065,8 +1022,14 @@ class MarketData:
             tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
                                 params={'_':int(time.time())}, timeout=6).json()
             price = engine._valid_live_observation(tick.get('price'),tick.get('time'),'COINBASE')
+        if self.candles is None or time.monotonic()-self.candle_at >= 5:
+            self.candles = engine._fetch_current_btc_candles()
+            self.candle_at = time.monotonic()
+        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
+        if not -5 <= age <= 120:
+            raise ValueError('Velas atrasadas: esperando actualización.')
         remaining = engine.get_seconds_remaining(market)
-        sig = engine._execution_signal(candles,engine.get_target_from_market(market),remaining,price,source,
+        sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
                                         market=market,ut_live_price=price if source=='COINBASE' else None)
         return sig
 
@@ -2843,7 +2806,7 @@ const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',cur
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
 const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
-let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set();
+let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
 const phoneLayout=window.matchMedia('(max-width:600px)');
 let lastHeight=0;
@@ -3127,7 +3090,7 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
     ctx.fillText(money(tip[1]),right+10,tipY+4);
   }
 }
-new ResizeObserver(()=>drawRoundPrice(displayMarket(current,Date.now()))).observe($('#roundPriceCanvas'));
+new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
 function updateGoalRing(realized,goal){
   const indicator=$('.mini-radar');
   const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
@@ -3207,26 +3170,12 @@ function updateRadarPosition(snapshot,net,netAtTarget){
   return close;
 }
 let settingsSignature='';
-function freshMarket(s,now){
-  const age=now-Date.parse(s?.updated), remaining=Date.parse(s?.market?.close_time)-now;
-  const observed=s?.observed??s?.metrics?.price_observed_at;
-  const priceAge=now-observed*1000;
-  return s?.status!=='SIN DATOS'&&age>=-5000&&age<15000&&remaining>0&&
-    Number.isFinite(s?.price)&&s.price>0&&Number.isFinite(observed)&&priceAge>=-5000&&priceAge<=30000;
-}
-function displayMarket(s,now){
-  const ownFresh=freshMarket(s,now), publicFresh=freshMarket(s?.public_market,now);
-  if(publicFresh&&(!ownFresh||(s.account_busy&&s.market.ticker===s.public_market.market.ticker)||
-      Date.parse(s.public_market.market.close_time)>Date.parse(s.market.close_time)))return s.public_market;
-  return s;
-}
-function update(s){current=s;const now=Date.now(), market=displayMarket(s,now);
-const fresh=!s.account_busy&&market===s&&freshMarket(s,now),active=fresh?s.signal:null;
-const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.account_busy?'ACTUALIZANDO CUENTA':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);const linked=s.execution_mode==='live';
+function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
+const entryStatus=s.execution_mode!=='live'?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=s.execution_mode==='live';
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked||s.account_busy;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
@@ -3252,28 +3201,22 @@ if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
-setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(market?.price));setText($('#targetPrice'),money(market?.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.mom5==null?'—':s.metrics.mom5.toFixed(3)+'% · 5 min');setText($('#volumeValue'),s.metrics?.vol_ratio==null?'—':s.metrics.vol_ratio.toFixed(2)+'×');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
-setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
+setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.mom5==null?'—':s.metrics.mom5.toFixed(3)+'% · 5 min');setText($('#volumeValue'),s.metrics?.vol_ratio==null?'—':s.metrics.vol_ratio.toFixed(2)+'×');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
+endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
 function tick(){
   const now=Date.now();
-  const market=displayMarket(current,now), marketFresh=freshMarket(market,now);
-  const usingPublic=market!==current;
-  const executionFresh=marketFresh&&!usingPublic&&!current?.account_busy;
-  const active=executionFresh?current.signal:null;
-  drawRoundPrice(market,now);
-  const endAt=Date.parse(market?.market?.close_time);
+  drawRoundPrice(current,now);
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
   setText($('#chartRoundClock'),remaining);
-  setText($('#marketLabel'),marketFresh?(market.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):
-    market?.updated?' · DATOS ATRASADOS':' · SIN DATOS');
-  setText($('#feedStatus'),marketFresh?'● Mercado conectado':'● Esperando datos');
-  setText($('#activeSignal'),active||'ESPERANDO');
-  setText($('#firstSignal'),market?.market?.ticker===current?.market?.ticker?(current?.first_signal||'—'):'—');
-  $('#radar').classList.toggle('paused',!marketFresh);
-  showRadarSignal(active);
-  if(!executionFresh)showRadarProgress(0);
+  if(current?.updated&&now-Date.parse(current.updated)>15000){
+    setText($('#marketLabel'),' · DATOS ATRASADOS');
+    setText($('#activeSignal'),'ESPERANDO');
+    $('#radar').classList.add('paused');
+    showRadarSignal(null);
+    showRadarProgress(0);
+  }
 }
 const kalshiBrowserKey='alpha-edge-kalshi-connection-v1';
 let restoreAttempted=false;
@@ -3315,7 +3258,6 @@ class Controller:
         self.bot=bot
         self.connection_root=bot
         self.seen={}
-        self._last_account_view = None
         self.connection={'message':'Cuenta REAL de Kalshi pendiente de conectar.'}
     def restore_browser_connection(self, token):
         if getattr(self.connection_root, 'portal_account_locks', None) is not None:
@@ -3410,47 +3352,15 @@ class Controller:
         if len(self.seen)>500:self.seen.pop(next(iter(self.seen)))
         return reply
     def snapshot(self):
-        bot = self.bot
-        connected = isinstance(bot, ConnectedBot)
-        # The independent public worker already runs on the connection root.
-        # Only expose market fields from it; its signal cannot authorize purchases.
-        public = self.connection_root.snapshot.copy() if connected else None
-        busy = connected and not bot.lock.acquire(blocking=False)
-        if busy:
-            cached = getattr(self, '_last_account_view', None)
-            if cached and cached[0] is bot:
-                result = cached[1].copy()
-            else:
-                result = dict(status='INICIANDO', settings=DEFAULTS.copy(),
-                              positions=[], totals={'cash':0,'accumulated':0,'realized':0,'completed':0},
-                              trades=[], events=[], execution_mode=bot.account.environment)
-        else:
-            if not connected:
-                bot.lock.acquire()
-            try:
-                result = bot.view()
-                result['has_trades'] = bool(bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
-            finally:
-                bot.lock.release()
-            if connected:
-                self._last_account_view = (bot, result.copy())
-        if public is not None:
-            result['public_market'] = {
-                'market':public.get('market'), 'price':public.get('price'),
-                'target':public.get('target'), 'source':public.get('source'),
-                'price_chart':public.get('price_chart'), 'updated':public.get('updated'),
-                'status':public.get('status'),
-                'observed': (public.get('metrics') or {}).get('price_observed_at'),
-            }
-        result['account_busy'] = busy
-        if busy:
-            result['message'] = 'Esperando respuesta de la cuenta de Kalshi.'
+        result=self.bot.view()
+        with self.bot.lock:
+            result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
         result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
         result['connection']=self.connection.copy()
-        if getattr(bot, 'auth_error', None):
-            result['connection'].update(message=bot.auth_error, state='error')
+        if getattr(self.bot, 'auth_error', None):
+            result['connection'].update(message=self.bot.auth_error, state='error')
         result['mode']='REAL'
-        if not connected:
+        if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
             if result.get('status') != 'SIN DATOS':
                 result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
@@ -3518,13 +3428,11 @@ def _refresh_runtime_bot(root):
     with root.lock:
         root.settings={key:root.settings.get(key,value) for key,value in DEFAULTS.items()}
         root.feed.__class__=MarketData
-        root.feed._init_candle_refresh()
         for linked in getattr(root,'connected_accounts',{}).values():
             with linked.lock:
                 linked.__class__=ConnectedBot
                 linked.account.__class__=KalshiAccount
                 linked.feed.__class__=AccountMarketData
-                linked.feed._init_candle_refresh()
                 if not hasattr(linked, 'credentials_lock'):
                     linked.credentials_lock = threading.RLock()
                     linked.auth_error = None
@@ -3616,12 +3524,10 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
         .block-container{padding:0!important;max-width:100%!important}
         header,footer{display:none!important}
         .stApp{background:#080e22}
-        /* Prevent Streamlit's refresh fade on the terminal and its host wrappers. */
-        [data-stale="true"]:has(.st-key-alpha_live_terminal),
-        .st-key-alpha_live_terminal,
-        .st-key-alpha_live_terminal :is(.element-container, [data-testid="stElementContainer"], [data-stale], iframe) {
+        /* Keep the terminal visible at full opacity while Streamlit refreshes it. */
+        :is(.element-container,[data-testid="stElementContainer"],[data-stale="true"]):has(iframe[title$=".alpha_edge_terminal"]),
+        iframe[title$=".alpha_edge_terminal"] {
             opacity:1!important;
-            transition:none!important;
         }
         </style>
         ''',
@@ -3678,5 +3584,4 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
             reply=controller.handle(event)
             if reply:
                 st.session_state.alpha_reply=reply
-    with st.container(key="alpha_live_terminal"):
-        live_terminal()
+    live_terminal()
