@@ -3518,7 +3518,23 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
     import tempfile
     if db_path is None:
         st.set_page_config(page_title='ALPHA EDGE · BTC 15 MIN',layout='wide',initial_sidebar_state='collapsed')
-    st.markdown('<style>.block-container{padding:0!important;max-width:100%!important}header,footer{display:none!important}.stApp{background:#080e22}</style>',unsafe_allow_html=True)
+    st.markdown(
+        '''
+        <style>
+        .block-container{padding:0!important;max-width:100%!important}
+        header,footer{display:none!important}
+        .stApp{background:#080e22}
+        /* Prevent Streamlit's refresh fade on the terminal and its host wrappers. */
+        [data-stale="true"]:has(.st-key-alpha_live_terminal),
+        .st-key-alpha_live_terminal,
+        .st-key-alpha_live_terminal :is(.element-container, [data-testid="stElementContainer"], [data-stale], iframe) {
+            opacity:1!important;
+            transition:none!important;
+        }
+        </style>
+        ''',
+        unsafe_allow_html=True,
+    )
     try:
         bot=_shared_runtime_bot(db_path)
         bot.access_allowed = access_allowed
@@ -3570,4 +3586,5 @@ def streamlit_main(*, db_path=None, access_allowed=None, session_allowed=None):
             reply=controller.handle(event)
             if reply:
                 st.session_state.alpha_reply=reply
-    live_terminal()
+    with st.container(key="alpha_live_terminal"):
+        live_terminal()
