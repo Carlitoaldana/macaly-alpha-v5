@@ -944,6 +944,42 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
+def round_market_quotes(market, book, market_at, previous):
+    """Prepare read-only prices and the implied UP midpoint for the current round."""
+    ticker = market['ticker']
+    reference = previous.get('reference') if previous and previous.get('ticker') == ticker else None
+    now = time.monotonic()
+    if book is not None:
+        observed = book['at']
+        if book.get('ticker') != ticker or not 0 <= now - observed < 10:
+            book, market_at = None, None
+    if book is None and (market_at is None or not 0 <= now - market_at < 10):
+        return {'ticker': ticker, 'reference': reference}
+
+    if book is not None:
+        def best_price(side, key):
+            levels = book.get(side, {}).get(key, ())
+            return levels[0][0] / 100 if levels else None
+        up = best_price('UP', 'asks')
+        down = best_price('DOWN', 'asks')
+        bid = best_price('UP', 'bids')
+    else:
+        observed = market_at
+        up = get_yes_ask(market)
+        down = get_no_ask(market)
+        bid = numeric_kalshi_price(market.get('yes_bid_dollars'), market.get('yes_bid'))
+
+    def price_cents(price):
+        return round(price * 100, 4) if price is not None and 0 < price < 1 else None
+
+    up, down, bid = map(price_cents, (up, down, bid))
+    chance = round((bid + up) / 2, 4) if bid is not None and up is not None and bid <= up else None
+    if reference is None:
+        reference = chance
+    return {'ticker': ticker, 'up': up, 'down': down, 'chance': chance, 'reference': reference,
+            'expires_at': time.time() + 10 - (now - observed)}
+
+
 class MarketData:
     def __init__(self):
         self.candles = None
@@ -1283,9 +1319,7 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        # La dirección de compra es la primera señal registrada de la ronda.
-        # El cerebro puede cambiar su señal activa sin cambiar ni bloquear esta entrada.
-        # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
+        # La dirección de compra es la señal confirmada vigente de la ronda.
         routes = None
         if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
             return 'Libro atrasado; esperando datos actuales.'
@@ -1382,16 +1416,17 @@ class Bot:
                 if book is not None and p['ticker']==market['ticker']:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
-            buy_side=state.get('first_direction')
             if book_message:
                 message=book_message
             elif had_position:
                 message='Gestión de posición abierta.'
             elif time.monotonic()<getattr(self,'_enter_block_until',0):
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
+            elif active not in ('UP', 'DOWN'):
+                message=state.get('opening_conflict') or 'Esperando señal vigente confirmada de la ronda.'
             else:
                 try:
-                    message=self.enter(market,book,buy_side,remaining,signal=sig)
+                    message=self.enter(market,book,active,remaining,signal=sig)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
@@ -1401,8 +1436,6 @@ class Bot:
                         self.event('ERROR DE ENTRADA',message[:400])
             if not self.positions() and self.close_requested:
                 self.close_requested=False
-            if buy_side is None and not had_position and not book_message:
-                message=state.get('opening_conflict') or 'Esperando primera señal confirmada de la ronda.'
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -1412,6 +1445,10 @@ class Bot:
                            'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
                            'book':book,'target':engine.get_target_from_market(market),
                            'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
+                           'kalshi_quotes':round_market_quotes(
+                               market, book, getattr(self.feed, 'market_at', None)
+                               if not isinstance(self, ConnectedBot) else None,
+                               self.snapshot.get('kalshi_quotes')),
                            'retention':state.get('retention_warning')}
 
     def loop(self):
@@ -2438,6 +2475,15 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 #chartTarget{color:var(--gold)}
 #chartDistance{font-size:11px;margin-left:7px;white-space:nowrap;font-weight:700}
 #roundPriceCanvas{display:block;width:100%;height:clamp(290px,48vw,450px)}
+.chart-market-quotes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 12px;
+  margin-top:9px;padding:12px 0 1px;border-top:1px solid #314369;align-items:center}
+.chart-market-quotes dt{color:var(--muted);font-size:11px;margin-bottom:5px}
+.chart-market-quotes dd{margin:0;min-width:0;font-size:clamp(14px,3.8vw,22px);font-weight:800;
+  font-variant-numeric:tabular-nums}
+.chart-market-price{text-align:center;border:1px solid #314369;border-radius:12px;padding:7px 3px}
+.chart-market-change{font-size:11px;display:inline-block;margin-left:3px;white-space:nowrap;color:var(--muted)}
+.chart-market-up,.chart-market-change[data-direction="up"]{color:#34d399}
+.chart-market-down,.chart-market-change[data-direction="down"]{color:#f87171}
 .martingale-levels{display:grid;gap:4px;padding:8px 0 12px;border-bottom:1px solid #314369}
 .martingale-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:5px 0;color:#e2eaff;font-size:11px}
 .martingale-row strong{color:var(--gold);font-variant-numeric:tabular-nums}
@@ -2602,6 +2648,14 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
 </div>
 <canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Kalshi"></canvas>
+<dl class="chart-market-quotes" aria-label="Cotizaciones de Kalshi">
+<div>
+<dt title="Punto medio entre la mejor oferta de compra y de venta de UP">UP implícito</dt>
+<dd><span id="chartUpChance">—</span> <span class="chart-market-change" id="chartUpChange" title="Variación desde la primera cotización de la ronda"></span></dd>
+</div>
+<div class="chart-market-price"><dt>Comprar UP</dt><dd class="chart-market-up" id="chartUpAsk">—</dd></div>
+<div class="chart-market-price"><dt>Comprar DOWN</dt><dd class="chart-market-down" id="chartDownAsk">—</dd></div>
+</dl>
 </div>
 </article>
 </section>
@@ -3203,9 +3257,26 @@ setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
 setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.mom5==null?'—':s.metrics.mom5.toFixed(3)+'% · 5 min');setText($('#volumeValue'),s.metrics?.vol_ratio==null?'—':s.metrics.vol_ratio.toFixed(2)+'×');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
 endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
+const quoteNumber = new Intl.NumberFormat('es-US',{maximumFractionDigits:2});
+function updateChartMarketQuotes(snapshot, now){
+  const quotes = snapshot?.kalshi_quotes;
+  const close = Date.parse(snapshot?.market?.close_time);
+  const fresh = snapshot?.status !== 'SIN DATOS' && quotes &&
+    quotes.ticker === snapshot.market?.ticker && now < close && now < quotes.expires_at * 1000;
+  const format = (value, unit) => fresh && Number.isFinite(value) ? quoteNumber.format(value)+unit : '—';
+  setText($('#chartUpAsk'), format(quotes?.up, '¢'));
+  setText($('#chartDownAsk'), format(quotes?.down, '¢'));
+  setText($('#chartUpChance'), format(quotes?.chance, '%'));
+  const change = fresh && Number.isFinite(quotes.chance) && Number.isFinite(quotes.reference)
+    ? Math.round((quotes.chance - quotes.reference) * 100) / 100 : 0;
+  const badge = $('#chartUpChange');
+  badge.dataset.direction = change > 0 ? 'up' : change < 0 ? 'down' : '';
+  setText(badge, change ? (change > 0 ? '+' : '')+quoteNumber.format(change)+' pp' : '');
+}
 function tick(){
   const now=Date.now();
   drawRoundPrice(current,now);
+  updateChartMarketQuotes(current,now);
   const sec=Number.isFinite(endAt)?Math.max(0,Math.floor((endAt-now)/1000)):null;
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
