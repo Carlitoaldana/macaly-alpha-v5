@@ -1149,6 +1149,14 @@ def size_for_budget(levels, dollars, fee_cents, limit):
         return None
     return quantity, float(value / quantity)
 
+def _ensure_cash_out_schema(db, columns=None):
+    if columns is None:
+        columns = {row[1] for row in db.execute('PRAGMA table_info(trades)')}
+    if 'cash_out_requested' not in columns:
+        db.execute('ALTER TABLE trades ADD COLUMN cash_out_requested INTEGER NOT NULL DEFAULT 0')
+        db.commit()
+
+
 class Bot:
     def __init__(self, db_path=None, feed=None):
         self.lock = threading.RLock()
@@ -1173,6 +1181,7 @@ class Bot:
                 self.db.execute('ALTER TABLE trades ADD COLUMN '+column+(' TEXT' if column=='entry_evidence' else ' REAL'))
         if 'tp_triggered' not in columns:
             self.db.execute('ALTER TABLE trades ADD COLUMN tp_triggered INTEGER NOT NULL DEFAULT 0')
+        _ensure_cash_out_schema(self.db, columns)
         saved=self.kv('settings') or {}
         self.settings={key:saved.get(key,value) for key,value in DEFAULTS.items()}
         self.put('settings',self.settings)
@@ -1295,6 +1304,8 @@ class Bot:
         reason=None
         if self.close_requested:
             reason='CIERRE MANUAL'
+        elif p.get('cash_out_requested'):
+            reason='CASH OUT MANUAL'
         elif p.get('tp_triggered'):
             reason='TAKE PROFIT AUTOMÁTICO'
         else:
@@ -1802,6 +1813,20 @@ class ConnectedBot(Bot):
                 if self.account_cash <= 0:
                     raise ValueError('Kalshi confirmó un saldo disponible de $0.00.')
             super().command(name)
+    def request_cash_out(self, trade_id):
+        if type(trade_id) is not int or trade_id <= 0:
+            raise ValueError('Selecciona una posición abierta válida.')
+        with self.lock:
+            position = self.db.execute(
+                'SELECT side, cash_out_requested FROM trades WHERE id=? AND closed IS NULL',
+                (trade_id,),
+            ).fetchone()
+            if position is None:
+                raise ValueError('Esa posición ya no está abierta.')
+            if not position['cash_out_requested']:
+                self.db.execute('UPDATE trades SET cash_out_requested=1 WHERE id=?', (trade_id,))
+                self.event('CASH OUT', f"#{trade_id} {position['side']} · Cierre manual solicitado.")
+
     def _position_check(self,ticker,expected):
         rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
         actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
@@ -2414,6 +2439,10 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .position hr{border:0;border-top:1px solid #354d79;width:80%;margin:22px auto}
 .position strong{font-size:12px}
 .position-target{margin:12px 0 0;font-size:10px;letter-spacing:.08em}
+.position .cash-out{align-self:center;min-height:42px;width:min(74%,215px);padding:8px 6px;
+  border:1px solid #f97981;border-radius:9px;background:#772b38;color:#fff;
+  font-weight:800;font-size:12px;letter-spacing:.06em}
+.position .cash-out:disabled{opacity:.65;cursor:default;filter:none}
 .performance{margin-top:12px}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .metrics strong{font-size:24px}
@@ -2609,6 +2638,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <span class="muted" id="positionNote">Sin operaciones</span>
 <hr>
 <strong id="openContracts" hidden>0 CONTRATOS</strong>
+<button type="button" class="cash-out" id="cashOut" hidden disabled>CASH OUT</button>
 <hr>
 <strong class="gold" id="positionSide">SIN POSICIÓN</strong>
 <small class="position-target"><span class="muted">STOP PROFIT</span> <b class="gold" id="positionTarget">—</b></small>
@@ -2880,10 +2910,30 @@ function height(){
   }
 }
 function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hidden');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('#toast').classList.add('hidden'),4500)}
-function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
+let cashOutConfirmedId = null;
+function refreshCashOut(){
+  const position = current?.execution_mode === 'live' ? current.positions?.[0] : null;
+  const button = $('#cashOut');
+  if(cashOutConfirmedId !== position?.id)cashOutConfirmedId = null;
+  const requested = position && (position.cash_out_requested || position.id === cashOutConfirmedId);
+  button.hidden = !position;
+  button.disabled = !position || !!pending || !!requested;
+  setText(button, requested ? 'CASH OUT SOLICITADO' : 'CASH OUT');
+}
+function busy(on){
+  for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on;
+  refreshCashOut();
+}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
 $('#start').onclick=()=>{if(current?.execution_mode!=='live'||!confirm('¿Iniciar compras reales en Kalshi con los ajustes actuales?'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
+$('#cashOut').onclick=()=>{
+  const position = current?.positions?.[0];
+  if($('#cashOut').disabled || !position)return;
+  if(confirm('¿Solicitar el cierre de esta posición '+position.side+' en Kalshi?')){
+    action('cash_out',{trade_id:position.id,accept_real:true});
+  }
+};
 const form=$('#settings');
 let levelLayout='';
 function martingalePreview(){
@@ -3245,6 +3295,7 @@ let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),
 }
 const recentClose=updateRadarPosition(s,marked?net:null,hasTarget?netAtTarget:null);
 const openPosition=s.positions[0];
+refreshCashOut();
 const closedPosition=openPosition?null:recentClose;
 const target=openPosition?.tp_pct??s.settings.take_profit_pct;
 setText($('#positionTarget'),target>0?target+' %':'DESACTIVADO');
@@ -3323,7 +3374,8 @@ window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!
   if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
 }if(reply?.kind==='restore_connection'){
   setBrowserNotice(reply.message);
-}if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
+}if(reply?.ok&&reply.kind==='cash_out'){cashOutConfirmedId=reply.trade_id}
+if(reply&&reply.ok&&reply.kind==='settings'){dirty=false;loaded=false;if(reply.saved_settings){if(args.snapshot)args.snapshot.settings=reply.saved_settings;form.elements.goal.value=String(reply.saved_settings.daily_goal_dollars);$('#goalDisplay').textContent=money(reply.saved_settings.daily_goal_dollars)}}if(args.snapshot)update(args.snapshot);if(reply&&reply.id&&!acknowledged.has(reply.id)){acknowledged.add(reply.id);if(acknowledged.size>100)acknowledged.delete(acknowledged.values().next().value);if(pending===reply.id){pending=null;busy(false)}if(reply.csv){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+reply.csv],{type:'text/csv;charset=utf-8'}));a.download='alpha_historial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}toast(reply.message);post('streamlit:setComponentValue',{value:{id:'ack-'+reply.id,action:'ack',payload:{}},dataType:'json'})}restoreKalshiConnection(args.snapshot);});
 window.addEventListener('resize',height);new ResizeObserver(height).observe(document.body);setInterval(tick,1000);post('streamlit:componentReady',{apiVersion:1});height();
 /* Vigilante de conexión: si el servidor deja de enviar datos (iPhone en segundo plano, red caída), recarga sola. */
 window.__lastRender=Date.now();window.__lastRevive=0;
@@ -3377,6 +3429,14 @@ class Controller:
                 self.bot.command(command)
                 reply['message']={'start':'Operaciones en Kalshi activadas.','pause':'Entradas pausadas; salidas vigiladas.',
                                   'close':'Cierre solicitado; esperando liquidez actual.'}[command]
+            elif action=='cash_out':
+                if not isinstance(self.bot, ConnectedBot):
+                    raise ValueError('Conecta la cuenta REAL de Kalshi antes de operar.')
+                if payload.get('accept_real') is not True:
+                    raise ValueError('Confirma el cierre de la posición.')
+                trade_id = payload.get('trade_id')
+                self.bot.request_cash_out(trade_id)
+                reply.update(trade_id=trade_id, message='Cash out solicitado. Esperando ejecución en Kalshi.')
             elif action=='settings':
                 self.bot.save_settings(payload);reply['saved_settings']=dict(self.bot.settings);reply['message']='Ajustes guardados. Meta acumulada: $'+str(self.bot.settings['daily_goal_dollars'])+' de ganancia; no se reinicia cada día.'
             elif action=='public':
@@ -3532,6 +3592,7 @@ def _refresh_runtime_bot(root):
         for linked in getattr(root,'connected_accounts',{}).values():
             with linked.lock:
                 linked.__class__=ConnectedBot
+                _ensure_cash_out_schema(linked.db)
                 linked.account.__class__=KalshiAccount
                 linked.feed.__class__=AccountMarketData
                 if not hasattr(linked, 'credentials_lock'):
