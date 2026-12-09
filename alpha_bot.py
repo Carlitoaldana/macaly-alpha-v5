@@ -2342,25 +2342,22 @@ class ConnectedBot(Bot):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
         self.account_cash=self.account.balance();self.balance_at=time.monotonic()
         progression=self.martingale_plan()
-        cash = Decimal(str(min(self.totals()['cash'], self.account_cash)))
-        allocation = (Decimal(str(progression['budget'])) if progression['enabled']
-                      else cash * self.settings['risk_pct'] / 100)
-        budget = min(Decimal(str(self.settings['max_trade_dollars'])), cash, allocation)
-        limit = int(self.settings['max_entry_cents'])
+        cash=min(self.totals()['cash'],self.account_cash)
+        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
+        budget=min(self.settings['max_trade_dollars'],cash,allocation)
+        limit=int(self.settings['max_entry_cents'])
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        # Calcular la cantidad al mismo precio limite que se envia a Kalshi.
-        max_quantity = int((budget * 100) // limit)
-        if max_quantity < 1:
-            return f'Presupuesto de ${budget:.2f} insuficiente para un contrato al límite de {limit}¢.'
-        fresh_asks = [level for level in fresh[side]['asks'] if level[0] <= limit]
-        sized = size_for_budget(fresh_asks,budget,0,limit)
+        # Recalcular con el libro fresco: el tope es el precio configurado,
+        # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
+        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
+        sized=size_for_budget(fresh_asks,budget,0,limit)
         if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
-        qty = min(sized[0], max_quantity)
+        qty,avg_price=sized
         if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
         plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':float(budget),
+              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
               'martingale_level':progression['level'] if progression['enabled'] else None}
         access_allowed = getattr(self, 'access_allowed', None)
         if access_allowed is not None and not access_allowed():
