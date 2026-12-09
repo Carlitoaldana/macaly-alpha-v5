@@ -2483,7 +2483,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 #chartDistance{font-size:11px;margin-left:7px;white-space:nowrap;font-weight:700}
 #roundPriceCanvas{display:block;width:100%;height:clamp(290px,48vw,450px)}
 .chart-market-quotes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;
-  margin-top:9px;padding:12px 0 1px;border-top:1px solid #314369;align-items:center}
+  margin:12px 0 0;align-items:center}
 .chart-market-quotes dt{color:var(--muted);font-size:11px;margin-bottom:5px}
 .chart-market-quotes dd{margin:0;min-width:0;font-size:clamp(14px,3.8vw,22px);font-weight:800;
   font-variant-numeric:tabular-nums}
@@ -2645,7 +2645,13 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <button id="pause">Ⅱ PAUSAR</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
-<div class="notice"><span id="radarNotice">El radar sigue las señales confirmadas. Pausar entradas conserva la gestión de salidas.</span></div>
+<dl class="chart-market-quotes" aria-label="Probabilidades implícitas del mercado de Kalshi">
+<div class="chart-market-price">
+<dt id="chartUpChanceLabel" title="Punto medio del libro de órdenes de UP">UP · Sube</dt>
+<dd class="chart-market-up"><span id="chartUpChance">—</span> <span class="chart-market-change" id="chartUpChange" title="Variación desde la primera cotización de la ronda"></span></dd>
+</div>
+<div class="chart-market-price"><dt>Baja · DOWN</dt><dd class="chart-market-down" id="chartDownChance">—</dd></div>
+</dl>
 <article class="panel price-chart">
 <h2>BTC · Ronda actual <span id="chartStatus">Esperando precios de Kalshi</span></h2>
 <div class="body">
@@ -2655,13 +2661,6 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
 </div>
 <canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Kalshi"></canvas>
-<dl class="chart-market-quotes" aria-label="Probabilidades implícitas del mercado de Kalshi">
-<div class="chart-market-price">
-<dt id="chartUpChanceLabel" title="Punto medio del libro de órdenes de UP">UP · Sube</dt>
-<dd class="chart-market-up"><span id="chartUpChance">—</span> <span class="chart-market-change" id="chartUpChange" title="Variación desde la primera cotización de la ronda"></span></dd>
-</div>
-<div class="chart-market-price"><dt>Baja · DOWN</dt><dd class="chart-market-down" id="chartDownChance">—</dd></div>
-</dl>
 </div>
 </article>
 </section>
@@ -3236,7 +3235,7 @@ setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#rada
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),(s.mode||'REAL')+' · '+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
-setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
+setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
