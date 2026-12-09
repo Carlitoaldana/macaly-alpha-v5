@@ -1310,7 +1310,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, quote
 from zoneinfo import ZoneInfo
@@ -2350,14 +2350,10 @@ class ConnectedBot(Bot):
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        # Reserve the order's limit price and a conservative fee per contract.
-        # The quadratic taker fee peaks at 50¢; round up to cover separate fills.
-        fee_price = min(Decimal(limit) / 100, Decimal('0.50'))
-        fee_cents = (Decimal(7) * fee_price * (1 - fee_price)).to_integral_value(
-            rounding=ROUND_CEILING)
-        max_quantity = int((budget * 100) // (limit + fee_cents))
+        # Calcular la cantidad al mismo precio limite que se envia a Kalshi.
+        max_quantity = int((budget * 100) // limit)
         if max_quantity < 1:
-            return f'Presupuesto de ${budget:.2f} insuficiente para un contrato al límite de {limit}¢ con comisión.'
+            return f'Presupuesto de ${budget:.2f} insuficiente para un contrato al límite de {limit}¢.'
         fresh_asks = [level for level in fresh[side]['asks'] if level[0] <= limit]
         sized = size_for_budget(fresh_asks,budget,0,limit)
         if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
