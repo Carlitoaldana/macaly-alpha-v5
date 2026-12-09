@@ -944,14 +944,14 @@ def round_price_chart(market, signal, previous):
     return {'ticker':ticker, 'start':start, 'end':end, 'source':source, 'points':sorted(points.items())}
 
 
-def round_market_quotes(market, book, market_at, previous):
+def round_market_quotes(market, book, market_at, previous, *, streaming=False):
     """Prepare read-only prices and the implied UP midpoint for the current round."""
     ticker = market['ticker']
     reference = previous.get('reference') if previous and previous.get('ticker') == ticker else None
     now = time.monotonic()
     if book is not None:
         observed = book['at']
-        if book.get('ticker') != ticker or not 0 <= now - observed < 10:
+        if book.get('ticker') != ticker or (not streaming and not 0 <= now - observed < 10):
             book, market_at = None, None
     if book is None and (market_at is None or not 0 <= now - market_at < 10):
         return {'ticker': ticker, 'reference': reference}
@@ -977,7 +977,8 @@ def round_market_quotes(market, book, market_at, previous):
     if reference is None:
         reference = chance
     return {'ticker': ticker, 'up': up, 'down': down, 'chance': chance, 'reference': reference,
-            'expires_at': time.time() + 10 - (now - observed)}
+            'expires_at': time.time() + (5 if streaming else 10 - (now - observed)),
+            'streaming': streaming}
 
 
 class MarketData:
@@ -1634,6 +1635,12 @@ class KalshiOrderBookStream:
             if time.monotonic() - self.book['at'] > 5:
                 return None
             return self.book
+
+    def latest_for_display(self, ticker):
+        # The live connection clears its book on disconnect or a lost sequence.
+        # A quiet but connected order book is still valid for display.
+        with self.lock:
+            return self.book if self.ticker == ticker else None
 
     def _run(self):
         from websockets.sync.client import connect
@@ -2475,7 +2482,7 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 #chartTarget{color:var(--gold)}
 #chartDistance{font-size:11px;margin-left:7px;white-space:nowrap;font-weight:700}
 #roundPriceCanvas{display:block;width:100%;height:clamp(290px,48vw,450px)}
-.chart-market-quotes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 12px;
+.chart-market-quotes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;
   margin-top:9px;padding:12px 0 1px;border-top:1px solid #314369;align-items:center}
 .chart-market-quotes dt{color:var(--muted);font-size:11px;margin-bottom:5px}
 .chart-market-quotes dd{margin:0;min-width:0;font-size:clamp(14px,3.8vw,22px);font-weight:800;
@@ -2648,13 +2655,12 @@ th{color:var(--muted);font-size:9px;text-transform:uppercase}
 <div class="chart-round-clock"><small>Tiempo restante</small><strong id="chartRoundClock" role="timer">—</strong></div>
 </div>
 <canvas id="roundPriceCanvas" role="img" aria-label="Precio de BTC durante la ronda frente al target de Kalshi"></canvas>
-<dl class="chart-market-quotes" aria-label="Cotizaciones de Kalshi">
-<div>
-<dt title="Punto medio entre la mejor oferta de compra y de venta de UP">UP implícito</dt>
-<dd><span id="chartUpChance">—</span> <span class="chart-market-change" id="chartUpChange" title="Variación desde la primera cotización de la ronda"></span></dd>
+<dl class="chart-market-quotes" aria-label="Probabilidades implícitas del mercado de Kalshi">
+<div class="chart-market-price">
+<dt id="chartUpChanceLabel" title="Punto medio del libro de órdenes de UP">UP · Sube</dt>
+<dd class="chart-market-up"><span id="chartUpChance">—</span> <span class="chart-market-change" id="chartUpChange" title="Variación desde la primera cotización de la ronda"></span></dd>
 </div>
-<div class="chart-market-price"><dt>Comprar UP</dt><dd class="chart-market-up" id="chartUpAsk">—</dd></div>
-<div class="chart-market-price"><dt>Comprar DOWN</dt><dd class="chart-market-down" id="chartDownAsk">—</dd></div>
+<div class="chart-market-price"><dt>Baja · DOWN</dt><dd class="chart-market-down" id="chartDownChance">—</dd></div>
 </dl>
 </div>
 </article>
@@ -3257,21 +3263,26 @@ setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
 setText($('#signalTitle'),active||(!fresh?'ESPERANDO DATOS':'ANALIZANDO'));setText($('#signalDetail'),s.quality||s.message);setText($('#signalDirection'),active||'—');setText($('#signalFirst'),s.first_signal||'—');setText($('#btcPrice'),money(s.price));setText($('#targetPrice'),money(s.target));setText($('#emaValue'),s.ema==='BULL'?'ALCISTA':s.ema==='BEAR'?'BAJISTA':'—');setText($('#rsiValue'),s.rsi?.toFixed(1)||'—');setText($('#momentumValue'),s.metrics?.mom5==null?'—':s.metrics.mom5.toFixed(3)+'% · 5 min');setText($('#volumeValue'),s.metrics?.vol_ratio==null?'—':s.metrics.vol_ratio.toFixed(2)+'×');setText($('#indicatorNote'),(s.source||'Sin fuente')+' · Lectura: '+localtime(s.updated)+' · '+(s.quality||'Esperando'));
 endAt=s.market?.close_time?Date.parse(s.market.close_time):null;setText($('#connectionNotice'),(browserNotice||s.connection?.message||'Cuenta sin conectar.')+(s.pending_orders?' · ÓRDENES PENDIENTES: '+s.pending_orders:''));height();tick()}
-const quoteNumber = new Intl.NumberFormat('es-US',{maximumFractionDigits:2});
+let lastChartQuotes = null;
 function updateChartMarketQuotes(snapshot, now){
   const quotes = snapshot?.kalshi_quotes;
-  const close = Date.parse(snapshot?.market?.close_time);
-  const fresh = snapshot?.status !== 'SIN DATOS' && quotes &&
-    quotes.ticker === snapshot.market?.ticker && now < close && now < quotes.expires_at * 1000;
-  const format = (value, unit) => fresh && Number.isFinite(value) ? quoteNumber.format(value)+unit : '—';
-  setText($('#chartUpAsk'), format(quotes?.up, '¢'));
-  setText($('#chartDownAsk'), format(quotes?.down, '¢'));
-  setText($('#chartUpChance'), format(quotes?.chance, '%'));
-  const change = fresh && Number.isFinite(quotes.chance) && Number.isFinite(quotes.reference)
-    ? Math.round((quotes.chance - quotes.reference) * 100) / 100 : 0;
+  const ticker = snapshot?.market?.ticker;
+  const open = now < Date.parse(snapshot?.market?.close_time);
+  if(!open || lastChartQuotes?.ticker !== ticker)lastChartQuotes = null;
+  const fresh = Boolean(open && quotes?.ticker === ticker && now < quotes?.expires_at * 1000 &&
+    (quotes.streaming || snapshot.status !== 'SIN DATOS') && Number.isFinite(quotes.chance));
+  if(fresh)lastChartQuotes = quotes;
+  const showingLast = !fresh && lastChartQuotes;
+  const displayed = fresh ? quotes : showingLast ? lastChartQuotes : null;
+  const up = displayed ? Math.round(displayed.chance) : null;
+  setText($('#chartUpChanceLabel'), showingLast ? 'UP · último dato' : 'UP · Sube');
+  setText($('#chartUpChance'), up === null ? '—' : up+'%');
+  setText($('#chartDownChance'), up === null ? '—' : (100-up)+'%');
+  const change = displayed && Number.isFinite(displayed.reference)
+    ? up - Math.round(displayed.reference) : 0;
   const badge = $('#chartUpChange');
   badge.dataset.direction = change > 0 ? 'up' : change < 0 ? 'down' : '';
-  setText(badge, change ? (change > 0 ? '+' : '')+quoteNumber.format(change)+' pp' : '');
+  setText(badge, change ? (change > 0 ? '+' : '')+change+' pp' : '');
 }
 function tick(){
   const now=Date.now();
@@ -3423,9 +3434,29 @@ class Controller:
         if len(self.seen)>500:self.seen.pop(next(iter(self.seen)))
         return reply
     def snapshot(self):
-        result=self.bot.view()
-        with self.bot.lock:
-            result['has_trades']=bool(self.bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
+        bot = self.bot
+        cached = getattr(self, '_terminal_account_view', None)
+        if cached is not None and cached[0] is bot and not bot.lock.acquire(blocking=False):
+            result = cached[1].copy()
+        else:
+            # If there is no cached view, obtain one complete view for this connection.
+            if cached is None or cached[0] is not bot:
+                bot.lock.acquire()
+            try:
+                result = bot.view()
+                result['has_trades'] = bool(bot.db.execute('SELECT 1 FROM trades LIMIT 1').fetchone())
+                self._terminal_account_view = (bot, result.copy())
+            finally:
+                bot.lock.release()
+
+        if isinstance(bot, ConnectedBot):
+            market = result.get('market')
+            stream = bot.feed.stream
+            if market and stream and (engine.get_seconds_remaining(market) or 0) > 0:
+                live_book = stream.latest_for_display(market['ticker'])
+                if live_book is not None:
+                    result['kalshi_quotes'] = round_market_quotes(
+                        market, live_book, None, result.get('kalshi_quotes'), streaming=True)
         result['portal_connection'] = getattr(self.connection_root, 'portal_account_locks', None) is not None
         result['connection']=self.connection.copy()
         if getattr(self.bot, 'auth_error', None):
@@ -3507,8 +3538,10 @@ def _refresh_runtime_bot(root):
                 if not hasattr(linked, 'credentials_lock'):
                     linked.credentials_lock = threading.RLock()
                     linked.auth_error = None
-                if linked.feed.stream and not hasattr(linked.feed.stream, 'retired'):
-                    linked.feed.stream.retired = threading.Event()
+                if linked.feed.stream:
+                    linked.feed.stream.__class__ = KalshiOrderBookStream
+                    if not hasattr(linked.feed.stream, 'retired'):
+                        linked.feed.stream.retired = threading.Event()
     root.start_worker()
     return root
 
