@@ -1313,6 +1313,38 @@ class Bot:
     def _execute_entry(self, *args, **kwargs):
         raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
 
+    def _signal_stats_init(self):
+        self.db.execute("""CREATE TABLE IF NOT EXISTS signal_results (
+            ticker TEXT PRIMARY KEY, direction TEXT NOT NULL, close_at REAL NOT NULL,
+            result TEXT, checked_at REAL NOT NULL DEFAULT 0)""")
+
+    def _resolve_signal_results(self):
+        # Poll only expired rounds, without affecting the trading path on API errors.
+        now=time.time()
+        with self.lock:
+            self._signal_stats_init()
+            row=self.db.execute("SELECT ticker FROM signal_results WHERE result IS NULL AND close_at<=? AND checked_at<=? ORDER BY checked_at,close_at LIMIT 1",(now,now-60)).fetchone()
+            if not row: return
+            ticker=row[0]
+            self.db.execute('UPDATE signal_results SET checked_at=? WHERE ticker=?',(now,ticker))
+            self.db.commit()
+        try:
+            m=self.feed.market_details(ticker)
+            if m.get('ticker')==ticker and m.get('status')=='finalized' and m.get('result') in ('yes','no') and not m.get('is_provisional',False):
+                with self.lock:
+                    self.db.execute('UPDATE signal_results SET result=? WHERE ticker=? AND result IS NULL',(m['result'],ticker))
+                    self.db.commit()
+        except Exception:
+            pass  # Pending until the next successful official query.
+
+    def _signal_stats(self):
+        self._signal_stats_init()
+        wins,losses,pending=self.db.execute("""SELECT
+            COALESCE(SUM(CASE WHEN (direction='UP' AND result='yes') OR (direction='DOWN' AND result='no') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN (direction='UP' AND result='no') OR (direction='DOWN' AND result='yes') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM signal_results""").fetchone()
+        return dict(wins=wins,losses=losses,pending=pending)
+
     def step(self):
         with self.lock:
             old_positions=self.positions()
@@ -1373,6 +1405,12 @@ class Bot:
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
             engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
+            self._signal_stats_init()
+            if state.get('first_direction') in ('UP','DOWN'):
+                close_at=pd.to_datetime(market.get('close_time'),utc=True,errors='coerce')
+                if not pd.isna(close_at):
+                    self.db.execute('INSERT OR IGNORE INTO signal_results(ticker,direction,close_at) VALUES (?,?,?)',
+                                    (market['ticker'],state['first_direction'],close_at.timestamp()))
             self.db.commit()
             active=state.get('active_direction')
             had_position=bool(self.positions())
@@ -1419,6 +1457,10 @@ class Bot:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
                     self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
+            try:
+                self._resolve_signal_results()
+            except Exception:
+                pass
             self.stop_event.wait(2)
 
     def start_worker(self):
@@ -1434,6 +1476,7 @@ class Bot:
     def view(self):
         with self.lock:
             result=dict(self.snapshot)
+            result['signal_stats']=self._signal_stats()
             result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
@@ -2552,7 +2595,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <span class="goal-orbit" aria-hidden="true"><svg viewBox="0 0 202 202"><defs><linearGradient id="goalSweepGold" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#e9b846" stop-opacity="0"/><stop offset=".55" stop-color="#f4c75a"/><stop offset="1" stop-color="#fff4c5"/></linearGradient></defs><path d="M 5.20 89.37 L 5.36 87.98 L 5.53 86.59 L 5.72 85.20 L 5.93 83.82 L 6.15 82.43 L 6.39 81.05 L 6.64 79.67 L 6.92 78.30 L 7.21 76.92 L 7.53 75.55 L 7.86 74.19 L 8.21 72.82 L 8.58 71.47 L 8.96 70.11 L 9.37 68.76 L 9.79 67.42 L 10.24 66.08 L 10.70 64.74 L 11.18 63.42 L 11.68 62.09 L 12.20 60.78 L 12.74 59.47 L 13.29 58.17 L 13.86 56.87 L 14.46 55.58 L 15.07 54.30 L 15.70 53.03 L 16.34 51.76 L 17.01 50.51 L 17.69 49.26 L 18.39 48.02 L 19.11 46.79 L 19.85 45.57 L 20.61 44.36 L 21.38 43.15 L 22.17 41.96 L 22.98 40.78 L 23.80 39.61 L 24.64 38.45 L 25.50 37.30 L 26.38 36.17 L 27.27 35.04 L 28.18 33.93 L 29.10 32.83 L 30.04 31.74 L 31.00 30.66 L 31.97 29.60 L 32.96 28.55 L 33.97 27.51 L 34.99 26.49 L 36.02 25.48 L 37.07 24.48 L 38.14 23.50 L 39.22 22.54 L 40.31 21.58 L 41.42 20.65 L 42.55 19.73 L 43.68 18.82 L 44.84 17.93 L 46.00 17.05 L 47.18 16.19 L 48.37 15.35 L 49.57 14.52 L 50.79 13.71 L 52.02 12.92 L 53.26 12.14 L 54.51 11.38 L 55.78 10.64 L 57.06 9.92 L 58.35 9.21 L 59.65 8.52 L 60.96 7.85 L 62.28 7.20 L 63.61 6.56 L 64.95 5.95 L 66.30 5.35 L 67.66 4.77 L 69.03 4.21 L 70.41 3.67 L 71.80 3.15 L 73.20 2.65 L 74.60 2.17 L 76.02 1.71 L 77.44 1.27 L 78.87 0.84 L 80.30 0.44 L 81.74 0.06 L 83.19 -0.30 L 84.65 -0.64 L 86.11 -0.96 L 87.58 -1.26 L 89.05 -1.54 L 90.53 -1.79 L 92.01 -2.03 L 93.50 -2.24 L 94.99 -2.44 L 96.49 -2.61 L 97.99 -2.76 L 99.49 -2.89 L 101.00 -3.00 L 101.00 13.00 L 99.72 12.91 L 98.44 12.84 L 97.16 12.79 L 95.88 12.76 L 94.59 12.75 L 93.30 12.76 L 92.01 12.78 L 90.73 12.83 L 89.44 12.89 L 88.15 12.97 L 86.86 13.08 L 85.57 13.20 L 84.28 13.34 L 82.99 13.50 L 81.70 13.68 L 80.42 13.88 L 79.13 14.10 L 77.85 14.33 L 76.57 14.59 L 75.30 14.86 L 74.02 15.16 L 72.75 15.47 L 71.49 15.81 L 70.22 16.16 L 68.96 16.53 L 67.71 16.92 L 66.46 17.33 L 65.22 17.76 L 63.98 18.21 L 62.74 18.67 L 61.52 19.16 L 60.29 19.66 L 59.08 20.18 L 57.87 20.72 L 56.67 21.28 L 55.48 21.86 L 54.29 22.45 L 53.11 23.07 L 51.94 23.70 L 50.78 24.35 L 49.63 25.01 L 48.48 25.70 L 47.35 26.40 L 46.22 27.12 L 45.11 27.86 L 44.00 28.61 L 42.91 29.38 L 41.82 30.17 L 40.75 30.98 L 39.69 31.80 L 38.64 32.64 L 37.60 33.49 L 36.58 34.36 L 35.56 35.25 L 34.56 36.15 L 33.57 37.07 L 32.60 38.00 L 31.63 38.95 L 30.68 39.91 L 29.75 40.89 L 28.83 41.88 L 27.92 42.89 L 27.03 43.91 L 26.15 44.95 L 25.29 45.99 L 24.44 47.06 L 23.61 48.13 L 22.79 49.22 L 21.99 50.32 L 21.21 51.44 L 20.44 52.57 L 19.69 53.71 L 18.95 54.86 L 18.23 56.02 L 17.53 57.20 L 16.85 58.38 L 16.18 59.58 L 15.54 60.79 L 14.91 62.00 L 14.29 63.23 L 13.70 64.47 L 13.13 65.72 L 12.57 66.98 L 12.03 68.24 L 11.51 69.52 L 11.01 70.80 L 10.54 72.09 L 10.08 73.39 L 9.64 74.70 L 9.22 76.01 L 8.82 77.33 L 8.44 78.66 L 8.08 80.00 L 7.74 81.34 L 7.43 82.68 L 7.13 84.04 L 6.86 85.39 L 6.62 86.75 L 6.39 88.12 L 6.20 89.49 Z" fill="url(#goalSweepGold)"/></svg></span>
 <strong>0%</strong>
 <span class="goal-amount" id="goalAmount"></span>
-<small id="goalStatus">OBJETIVO ACUMULADO</small>
+<small id="goalStatus">EFECTIVIDAD</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
@@ -3159,16 +3202,18 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
   }
 }
 if(typeof ResizeObserver!=='undefined' && $('#roundPriceCanvas'))new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
-function updateGoalRing(realized,goal){
+function updateGoalRing(stats){
   const indicator=$('.mini-radar');
-  const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
+  const wins=Number(stats?.wins||0), losses=Number(stats?.losses||0), total=wins+losses;
+  const progress=total?wins/total*100:0;
   indicator.style.setProperty('--ring-progress',progress+'%');
   indicator.style.setProperty('--goal-angle',progress*3.6+'deg');
-  indicator.classList.toggle('goal-in-progress',progress>0&&progress<100);
-  indicator.classList.toggle('goal-reached',progress>=100);
-  setText($('.mini-radar strong'),(progress<100?Math.floor(progress):100)+'%');
-  setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
-  setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
+  indicator.style.setProperty('--ring-color',total?'#39e6a0':'var(--gold)');
+  indicator.querySelector('.ring-progress').style.background=total?'conic-gradient(#39e6a0 '+progress+'%, #ef5350 '+progress+'%)':'';
+  setText($('.mini-radar strong'),total?progress.toFixed(0)+'%':'—');
+  setText($('#goalAmount'),total?'G '+progress.toFixed(0)+'% · P '+(100-progress).toFixed(0)+'%': 'G 0 · P 0');
+  setText($('#goalStatus'),'EFECTIVIDAD');
+  indicator.title='Primera señal por ronda · Ganadas: '+wins+' · Perdidas: '+losses+' · Pendientes: '+Number(stats?.pending||0);
 }
 function showRadarSignal(signal){
   $('#radar').classList.toggle('waiting',!signal);
@@ -3245,7 +3290,7 @@ const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
