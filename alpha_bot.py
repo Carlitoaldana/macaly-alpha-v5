@@ -3211,9 +3211,9 @@ function updateGoalRing(stats){
   indicator.style.setProperty('--ring-color',total?'#39e6a0':'var(--gold)');
   indicator.querySelector('.ring-progress').style.background=total?'conic-gradient(#39e6a0 '+progress+'%, #ef5350 '+progress+'%)':'';
   setText($('.mini-radar strong'),total?progress.toFixed(0)+'%':'—');
-  setText($('#goalAmount'),total?'G '+progress.toFixed(0)+'% · P '+(100-progress).toFixed(0)+'%': 'G 0 · P 0');
+  setText($('#goalAmount'),total?'WIN '+progress.toFixed(0)+'% · LOSS '+(100-progress).toFixed(0)+'%': 'WIN 0 · LOSS 0');
   setText($('#goalStatus'),'EFECTIVIDAD');
-  indicator.title='Primera señal por ronda · Ganadas: '+wins+' · Perdidas: '+losses+' · Pendientes: '+Number(stats?.pending||0);
+  indicator.title='Primera señal por ronda · WIN: '+wins+' · LOSS: '+losses+' · Pendientes: '+Number(stats?.pending||0);
 }
 function showRadarSignal(signal){
   $('#radar').classList.toggle('waiting',!signal);
