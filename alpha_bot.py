@@ -1296,7 +1296,7 @@ class Bot:
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan()
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
+        budget = min(max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
         # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
         # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
@@ -1928,7 +1928,7 @@ class ConnectedBot(Bot):
         progression=self.martingale_plan()
         cash=min(self.totals()['cash'],self.account_cash)
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
+        budget=min(cash,allocation)
         limit=int(self.settings['max_entry_cents'])
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
@@ -2559,6 +2559,40 @@ body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 10
 
 .sidebar .mini-radar .goal-orbit{inset:0;z-index:4;animation:sweep 3s linear infinite;filter:drop-shadow(0 0 5px #ffd36b);overflow:visible}
 .sidebar .mini-radar .goal-orbit svg{overflow:visible}
+
+/* Paleta oscura */
+:root{color-scheme:dark;--bg:#030c19;--panel:#091727;--blue:#10283b;--muted:#a8bbce;--gold:#f6ce79;--text:#f1f6fa;--line:#38546a;--green:#56e9c8}
+html,body{background:var(--bg);color:var(--text)}
+body{background:radial-gradient(ellipse 55% 360px at 48% 0,#0c2938,transparent),#030c19}
+.sidebar,.panel,.topbar,.summary>article:nth-child(2),.radar-panel{background:linear-gradient(155deg,#0a192b,#061322 84%) padding-box,linear-gradient(135deg,#e4c47c,#675a42 35%,#384959 75%,#be9d5e) border-box;border-color:transparent;box-shadow:0 4px 14px #0106114d}
+.sidebar{background:radial-gradient(ellipse 46% 158px at 50% 50px,#07435899,transparent),linear-gradient(#041322,#04101e);border-color:#a88b55}
+.sidebar .jc-brand-logo{filter:drop-shadow(0 3px 9px #02060b88)}
+.sidebar .nav button,button:not(.primary):not(.danger),.chip,.section-title{border-color:#42647e;background:linear-gradient(145deg,#0b2034,#061221);box-shadow:none;text-shadow:none}
+.sidebar .nav button.active,.nav button.active{color:#ffdf93;background:linear-gradient(115deg,#3e311c,#191e21);border-color:#f0c46f}
+.sidebar .nav button.active span,.section-title b,.panel h2,.summary>article:nth-child(2) h2{color:var(--gold)}
+.section-title{background:#081625}
+.panel h2{background:transparent;border-bottom-color:#1e3547}
+.radar-sub,.label,.muted,.topbar small,.brand small{color:var(--muted)}
+.feed-notice,.notice{background:#d7a94710;border-color:#94744280;color:#f9dc9f}
+.chip{background:#071625;color:#d7e5ee;border-color:#3a566e}
+.sidebar .mini-radar{background:radial-gradient(circle,#083343,#04121f);box-shadow:0 0 0 3px #163343,0 0 18px #0caba827}
+.sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#1d3d50 var(--ring-progress))}
+.radar-panel .radar{border-color:#f8cc78;background:radial-gradient(circle,transparent 45%,#24d2c7 45.5%,transparent 46.2% 54%,#116568 54.5%,transparent 55.2% 65%,#10515d 65.5%,transparent 66.2%),radial-gradient(circle,#06434c,#032330 39%,#02101e 71%);box-shadow:0 0 0 4px #030c16,0 0 0 7px #19374c,0 0 30px #0d9d9a20,inset 0 0 18px #010911}
+.radar::before,.radar::after{background:#36c2b852}
+.radar .radar-core,.radar.waiting:not(.closed-win) .radar-core{background:#041221;border-color:#43ead9;box-shadow:0 0 22px #10e4cc4d}
+.radar .sweep{background:conic-gradient(transparent 0deg 278deg,#06a69a0a 283deg,#17d8ad55 325deg,#ecc67477 352deg,#ffe4a1 359deg,transparent 360deg)}
+.radar-scan-waves i{border-color:#46cfbf;box-shadow:0 0 5px #39f8d855}
+.position,.position-money>div,.price-chart .body,.table-wrap{background:transparent}
+.position hr,td,th,.field,.topbar>div{border-color:#24394b}
+.panel input:not([type=checkbox]):not([type=radio]),.panel select,.panel textarea,.chart-quotes>div,.metrics>div,.kalshi-probs>div,th{background:#061322;border-color:#29485c;color:#eaf4fa;box-shadow:none}
+.panel input:focus,.panel select:focus{border-color:var(--gold)}
+#roundPriceCanvas,.strength{background:#04111e}
+.controls button,button.primary,button.danger{box-shadow:none}
+button.primary{background:linear-gradient(110deg,#dfae49,#f7d581);border-color:#efca7e;color:#0b1724}
+button.danger{background:#381d29;border-color:#8c414d;color:#ff9aa6}
+button:disabled{filter:none}
+#kalshiUp{color:var(--green)}
+#kalshiDown{color:#ff8295}
 </style>
 </head>
 <body>
