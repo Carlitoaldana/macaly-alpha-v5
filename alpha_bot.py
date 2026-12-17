@@ -1138,6 +1138,10 @@ class Bot:
             self.db.execute('ALTER TABLE trades ADD COLUMN tp_triggered INTEGER NOT NULL DEFAULT 0')
         saved=self.kv('settings') or {}
         self.settings={key:saved.get(key,value) for key,value in DEFAULTS.items()}
+        # Migración única por cuenta: conservar futuras preferencias del cliente.
+        if not self.kv('migration_stop_loss_50_v1'):
+            self.settings['stop_loss_pct'] = 50
+            self.put('migration_stop_loss_50_v1', True)
         self.put('settings',self.settings)
         self.db.commit()
         self.running = False
