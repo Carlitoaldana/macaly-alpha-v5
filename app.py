@@ -34,12 +34,12 @@ from urllib.parse import quote
 from datetime import datetime, timezone
 NEW_ROUND_WAIT = 8
 NEW_ENTRY_LOCK = 75
-SIGNAL_CONFIRM_READINGS = 1
+SIGNAL_CONFIRM_READINGS = 2
 SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
-LIVE_PRICE_MAX_AGE = 10.0
+LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v463_fast_ut"
+SIGNAL_ENGINE_REVISION = "btc_signal_v461_no_ai_no_levels"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -475,8 +475,7 @@ def _entry_route_checks(sig, seconds_left):
                               else (label, ok) for label, ok in checks]
                     name += " + UT"
             checks = checks+[("Fuera de la zona de ruido",noise_ok),
-                            ("Distancia al target y tiempo respaldan la dirección",target_ok),
-                            ("UT a favor",sig.get("ut_direction") == side)]
+                            ("Distancia al target y tiempo respaldan la dirección",target_ok)]
             sides[side].append({"name":name,"checks":checks,"ut_replaced":ut_replaced,"met":sum(bool(ok) for _,ok in checks),
                                 "total":len(checks),"complete":all(bool(ok) for _,ok in checks)})
     return {"valid":True,"sides":sides,"noise_ok":noise_ok}
@@ -545,17 +544,12 @@ def _round_ut_direction(df, live_price, market):
     if not markers:
         return None
     marker = markers[-1]
-    # UT conserva su dirección hasta un cruce contrario, incluso entre rondas.
-    return marker["direction"]
+    if marker["time"] >= opened.timestamp():
+        return marker["direction"]
+    return None
 
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None,
                                  ut_direction=None):
-    df = df.copy()
-    if live_price is not None and df.iloc[-1]["time"] == pd.Timestamp.now(tz="UTC").floor("min"):
-        idx = df.index[-1]
-        df.at[idx,"close"] = float(live_price)
-        df.at[idx,"high"] = max(float(df.at[idx,"high"]),float(live_price))
-        df.at[idx,"low"] = min(float(df.at[idx,"low"]),float(live_price))
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
     l1,l3,l5=one.iloc[-1],three.iloc[-1],five.iloc[-1]
     candle_price=float(l1["close"]); price=float(live_price) if live_price is not None else candle_price
@@ -586,19 +580,13 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
         "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
-    # UT + impulso inmediato: sin consenso de velas de 3/5 minutos.
-    previous = float(one.iloc[-2]["close"])
-    recent_atr = (price - previous) / atr
-    fast_macd = float(l1["macd_hist"])
-    candidate = None
-    if ut_direction in ("UP", "DOWN") and distance is not None:
-        sign = 1 if ut_direction == "UP" else -1
-        if sign * recent_atr > 0.05 and (sign * fast_macd > 0 or sign * target_atr > 0.10):
-            # Evitar confirmar el lado contrario al objetivo si ya está lejos.
-            if sign * target_atr >= -0.35:
-                candidate = ut_direction
-    selected = None
-    quality = "SEÑAL CONFIRMADA" if candidate else "SIN CONFIRMACIÓN"
+    route_view = _entry_route_checks(route_input, seconds_left)
+    eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
+                for side in ("UP","DOWN")}
+    choices = [side for side in ("UP","DOWN") if eligible[side]]
+    candidate = choices[0] if len(choices)==1 else None
+    selected = min(eligible[candidate], key=lambda route: bool(route.get("ut_replaced"))) if candidate else None
+    quality = selected["name"] if selected else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
     flow_support = {"used":quality=="FLUJO + IMPULSO", "direction":flow_side if flow_context["valid"] else None,
                     "reason":"FLUJO CORROBORADO" if quality=="FLUJO + IMPULSO" else "CONTEXTO"}
     # Compatibility score: descriptive evidence for existing UI/closing reader; no longer gates entries at +/-4.
@@ -669,15 +657,32 @@ def _direction_evidence(signal):
     return families
 
 def _direction_consistent(candidate, signal, active=None):
-    """La misma señal rápida autoriza entrada y cambio de dirección."""
-    return (candidate in ("UP", "DOWN") and isinstance(signal, dict)
-            and signal.get("data_valid") is not False
-            and signal.get("candidate") == candidate
-            and signal.get("ut_direction") == candidate)
+    """Single policy for entry and reversal, using nonduplicated families.
+
+    Reversal requires stronger consensus than first entry; a transient
+    oscillation cannot override a previously confirmed signal.
+    """
+    if candidate not in ("UP", "DOWN"):
+        return False
+    families = _direction_evidence(signal)
+    if (signal or {}).get("ut_direction") == candidate:
+        # When UT substitutes a directional family, count it once in its place.
+        replaced = signal.get("ut_replaced")
+        if replaced in ("trend", "structure", "oscillator", "momentum"):
+            families.pop(replaced, None)
+        families["ut"] = candidate
+    agree = sum(v == candidate for v in families.values())
+    oppose = len(families) - agree
+    if active in ("UP", "DOWN") and active != candidate:
+        return agree >= 3 and oppose == 0
+    return agree >= 3 and agree > oppose
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
     """Validate the live price used for this round’s first signal."""
     state["opening_conflict"] = None
+    if state.get("first_direction") in ("UP", "DOWN"):
+        return candidate
+
     signal = signal or {}
     market = market or {}
     price = _plan_number(signal.get("price"))
@@ -745,6 +750,9 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_count"] = 0
         state["pending_since"] = None
         state["pending_last_at"] = None
+        if seconds_left is not None and seconds_left <= 0:
+            state["active_direction"] = None
+            state["active_since"] = None
         return
     source = signal.get("price_source") if signal else None
     if source in ("KALSHI LIVE", "COINBASE", "COINBASE CANDLE"):
@@ -760,12 +768,10 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_count"] = 0
         state["pending_since"] = None
         state["pending_last_at"] = None
-        _reset_withdrawal(state)
-        if state.get("active_direction") in ("UP", "DOWN"):
-            state["opening_conflict"] = None
+        _review_active_retention(state, signal, seconds_left, now)
         return
 
-    _reset_withdrawal(state)
+    _review_active_retention(state, signal, seconds_left, now)
     if candidate == state.get("active_direction"):
         state["pending_direction"] = None
         state["pending_count"] = 0
@@ -773,7 +779,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["pending_last_at"] = None
         return
 
-    if SIGNAL_CONFIRM_READINGS > 1 and state.get("first_direction") in ("UP", "DOWN"):
+    if state.get("first_direction") in ("UP", "DOWN"):
         last = state.get("pending_last_at")
         if isinstance(last, str):
             try:
@@ -855,11 +861,11 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 API = 'https://external-api.kalshi.com/trade-api/v2'
-DEFAULTS = dict(contracts=1, max_entry_cents=60,
-                take_profit_pct=90, stop_loss_pct=10,
+DEFAULTS = dict(entry_start_minute=0, contracts=1, min_entry_cents=0, max_entry_cents=60,
+                take_profit_pct=90, stop_loss_pct=50,
                 max_entries_round=1, daily_goal_dollars=50,
                 max_trade_dollars=10, starting_balance=50,
-                fee_cents_per_contract=2, close_on_reverse=True, risk_pct=10,
+                fee_cents_per_contract=2, close_on_reverse=False, risk_pct=10,
                 martingale_enabled=False, martingale_levels=4, martingale_initial=0.50)
 MARTINGALE_SETTINGS = ('martingale_enabled', 'martingale_levels', 'martingale_initial')
 
@@ -888,7 +894,7 @@ def dumps(value):
 def valid_settings(raw):
     if not isinstance(raw, dict) or set(raw) != set(DEFAULTS):
         raise ValueError('Envía todos los ajustes; hay campos desconocidos o ausentes.')
-    bounds = {'contracts':(1,1000), 'max_entry_cents':(2,99),
+    bounds = {'entry_start_minute':(0,14), 'contracts':(1,1000), 'min_entry_cents':(0,99), 'max_entry_cents':(1,99),
               'take_profit_pct':(0,100), 'stop_loss_pct':(0,100),
               'max_entries_round':(1,100),
               'daily_goal_dollars':(0,100000),
@@ -906,7 +912,18 @@ def valid_settings(raw):
         if not isinstance(raw[key], bool):
             raise ValueError(f'El ajuste {key} debe ser sí o no.')
         out[key] = raw[key]
+    if out['min_entry_cents'] > out['max_entry_cents']:
+        raise ValueError('El precio mínimo no puede superar el máximo.')
     return out
+
+def entry_window_allowed(market, settings):
+    try:
+        close = datetime.fromisoformat(str(market['close_time']).replace('Z', '+00:00'))
+        left = (close - utcnow()).total_seconds()
+        elapsed = 900 - left
+        return left > 0 and settings['entry_start_minute'] * 60 <= elapsed
+    except (KeyError, TypeError, ValueError):
+        return False
 
 def round_price_chart(market, signal, previous):
     """Build a display series from one validated price source at a time."""
@@ -1024,7 +1041,7 @@ class MarketData:
             raise ValueError('Velas atrasadas: esperando actualización.')
         remaining = engine.get_seconds_remaining(market)
         sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
-                                        market=market,ut_live_price=price)
+                                        market=market,ut_live_price=price if source=='COINBASE' else None)
         return sig
 
     def book(self, ticker, depth=0):
@@ -1132,6 +1149,10 @@ class Bot:
             self.db.execute('ALTER TABLE trades ADD COLUMN tp_triggered INTEGER NOT NULL DEFAULT 0')
         saved=self.kv('settings') or {}
         self.settings={key:saved.get(key,value) for key,value in DEFAULTS.items()}
+        # Migración única por cuenta: conservar futuras preferencias del cliente.
+        if not self.kv('migration_stop_loss_50_v1'):
+            self.settings['stop_loss_pct'] = 50
+            self.put('migration_stop_loss_50_v1', True)
         self.put('settings',self.settings)
         self.db.commit()
         self.running = False
@@ -1263,9 +1284,6 @@ class Bot:
                 reason='STOP LOSS'
             elif p.get('sl_pct') is None and p.get('sl') and price<=p['entry']-p['sl']:
                 reason='STOP LOSS'
-            elif p['reverse'] and signal in ('UP','DOWN'):
-                if signal!=p['side']:
-                    reason='CAMBIO DE SEÑAL'
         if reason:
             self._close(p,price,reason)
 
@@ -1277,14 +1295,13 @@ class Bot:
             return 'Entradas pausadas o posición en gestión.'
         if not signal or signal.get('data_valid') is not True:
             return 'Esperando datos válidos del mercado.'
-        if signal.get("candidate") not in (None, side) or signal.get("ut_direction") != side:
-            return "Esperando señal vigente."
-        # Se conservan los controles de datos, precio, liquidez, presupuesto y ronda.
+        # La dirección de compra es la señal confirmada vigente de la ronda.
         routes = None
         if book['ticker']!=market['ticker'] or time.monotonic()-book['at']>5:
             return 'Libro atrasado; esperando datos actuales.'
         actual=engine.get_seconds_remaining(market)
         if actual is None or actual<=0:return 'Fuera de ventana de entrada.'
+        if not entry_window_allowed(market, s):return 'Esperando ventana de compra configurada.'
         total=self.totals()
         if s['daily_goal_dollars'] and total['accumulated']>=s['daily_goal_dollars']:
             return 'Meta de ganancia acumulada alcanzada.'
@@ -1292,13 +1309,16 @@ class Bot:
         if count>=s['max_entries_round']:return 'Máximo de entradas de esta ronda alcanzado.'
         progression = self.martingale_plan()
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
-        budget = min(s['max_trade_dollars'], max(0.0,total['cash']), allocation)
+        budget = min(max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
         # En cuenta REAL, el presupuesto dimensiona contratos por el ASK real.
         # Kalshi calcula/cobra sus propias comisiones; no aplicamos la tarifa
         # configurable del simulador para bloquear la entrada.
         entry_fee_rate = 0 if isinstance(self, ConnectedBot) else s['fee_cents_per_contract']
-        sized=size_for_budget(book[side]['asks'],budget,entry_fee_rate,s['max_entry_cents'])
+        asks=book[side]['asks']
+        if not asks or min(x[0] for x in asks)<s['min_entry_cents']:
+            return 'Esperando precio ASK dentro del rango mínimo y máximo.'
+        sized=size_for_budget(asks,budget,entry_fee_rate,s['max_entry_cents'])
         if sized is None:return 'No hay contratos ASK disponibles dentro de tu límite de precio.'
         quantity,price=sized
         fee=quantity*entry_fee_rate/100
@@ -1308,6 +1328,38 @@ class Bot:
 
     def _execute_entry(self, *args, **kwargs):
         raise ValueError("Conecta la cuenta REAL de Kalshi antes de operar.")
+
+    def _signal_stats_init(self):
+        self.db.execute("""CREATE TABLE IF NOT EXISTS signal_results (
+            ticker TEXT PRIMARY KEY, direction TEXT NOT NULL, close_at REAL NOT NULL,
+            result TEXT, checked_at REAL NOT NULL DEFAULT 0)""")
+
+    def _resolve_signal_results(self):
+        # Poll only expired rounds, without affecting the trading path on API errors.
+        now=time.time()
+        with self.lock:
+            self._signal_stats_init()
+            row=self.db.execute("SELECT ticker FROM signal_results WHERE result IS NULL AND close_at<=? AND checked_at<=? ORDER BY checked_at,close_at LIMIT 1",(now,now-60)).fetchone()
+            if not row: return
+            ticker=row[0]
+            self.db.execute('UPDATE signal_results SET checked_at=? WHERE ticker=?',(now,ticker))
+            self.db.commit()
+        try:
+            m=self.feed.market_details(ticker)
+            if m.get('ticker')==ticker and m.get('status')=='finalized' and m.get('result') in ('yes','no') and not m.get('is_provisional',False):
+                with self.lock:
+                    self.db.execute('UPDATE signal_results SET result=? WHERE ticker=? AND result IS NULL',(m['result'],ticker))
+                    self.db.commit()
+        except Exception:
+            pass  # Pending until the next successful official query.
+
+    def _signal_stats(self):
+        self._signal_stats_init()
+        wins,losses,pending=self.db.execute("""SELECT
+            COALESCE(SUM(CASE WHEN (direction='UP' AND result='yes') OR (direction='DOWN' AND result='no') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN (direction='UP' AND result='no') OR (direction='DOWN' AND result='yes') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN result IS NULL THEN 1 ELSE 0 END),0) FROM signal_results""").fetchone()
+        return dict(wins=wins,losses=losses,pending=pending)
 
     def step(self):
         with self.lock:
@@ -1369,6 +1421,12 @@ class Bot:
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
             engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
+            self._signal_stats_init()
+            if state.get('first_direction') in ('UP','DOWN'):
+                close_at=pd.to_datetime(market.get('close_time'),utc=True,errors='coerce')
+                if not pd.isna(close_at):
+                    self.db.execute('INSERT OR IGNORE INTO signal_results(ticker,direction,close_at) VALUES (?,?,?)',
+                                    (market['ticker'],state['first_direction'],close_at.timestamp()))
             self.db.commit()
             active=state.get('active_direction')
             had_position=bool(self.positions())
@@ -1376,18 +1434,17 @@ class Bot:
                 if book is not None and p['ticker']==market['ticker']:
                     self._arm_take_profit(p,market,book)
                     self.manage(p,book,active,remaining)
-            buy_side=active if active in ('UP','DOWN') and sig.get('ut_direction') == active and sig.get('candidate') in (None, active) else None
-            if buy_side and not engine._round_opening_crosscheck(dict(state),buy_side,sig,market,utcnow()):
-                buy_side=None
             if book_message:
                 message=book_message
             elif had_position:
                 message='Gestión de posición abierta.'
             elif time.monotonic()<getattr(self,'_enter_block_until',0):
                 message=getattr(self,'_enter_block_msg','Entrada en pausa breve tras un error.')
+            elif active not in ('UP', 'DOWN'):
+                message=state.get('opening_conflict') or 'Esperando señal vigente confirmada de la ronda.'
             else:
                 try:
-                    message=self.enter(market,book,buy_side,remaining,signal=sig)
+                    message=self.enter(market,book,active,remaining,signal=sig)
                 except Exception as exc:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
@@ -1397,8 +1454,6 @@ class Bot:
                         self.event('ERROR DE ENTRADA',message[:400])
             if not self.positions() and self.close_requested:
                 self.close_requested=False
-            if buy_side is None and not had_position and not book_message:
-                message=(f'{active} mantenida · esperando condiciones de entrada.' if active in ('UP','DOWN') else (state.get('opening_conflict') or 'Esperando señal vigente.'))
             if not isinstance(self,ConnectedBot):
                 message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
@@ -1418,6 +1473,10 @@ class Bot:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
                     self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
+            try:
+                self._resolve_signal_results()
+            except Exception:
+                pass
             self.stop_event.wait(2)
 
     def start_worker(self):
@@ -1433,6 +1492,7 @@ class Bot:
     def view(self):
         with self.lock:
             result=dict(self.snapshot)
+            result['signal_stats']=self._signal_stats()
             result.update(running=self.running,pause_reason=self.pause_reason,close_requested=self.close_requested,settings=self.settings.copy(),
                           positions=self.positions(),totals=self.totals(),
                           trades=[dict(r) for r in self.db.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 200')],
@@ -1884,33 +1944,42 @@ class ConnectedBot(Bot):
         progression=self.martingale_plan()
         cash=min(self.totals()['cash'],self.account_cash)
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(self.settings['max_trade_dollars'],cash,allocation)
+        budget=min(cash,allocation)
         limit=int(self.settings['max_entry_cents'])
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
         # Recalcular con el libro fresco: el tope es el precio configurado,
         # y el presupuesto se calcula al ASK real, sin reserva ficticia de fees.
-        fresh_asks=[x for x in fresh[side]['asks'] if x[0]<=limit]
+        asks=fresh[side]['asks']
+        if not asks or min(x[0] for x in asks)<self.settings['min_entry_cents']:
+            return 'Precio ASK inferior al mínimo configurado o sin liquidez.'
+        fresh_asks=[x for x in asks if x[0]<=limit]
         sized=size_for_budget(fresh_asks,budget,0,limit)
         if sized is None:return 'No hay contratos disponibles al precio máximo configurado.'
         qty,avg_price=sized
         if fill_book(fresh_asks,qty,limit) is None:return 'La liquidez cambió; se espera el siguiente libro.'
-        plan={'reverse':self.settings['close_on_reverse'],'tp_pct':self.settings['take_profit_pct'],
+        plan={'reverse':False,'tp_pct':self.settings['take_profit_pct'],
               'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
               'martingale_level':progression['level'] if progression['enabled'] else None}
         access_allowed = getattr(self, 'access_allowed', None)
         if access_allowed is not None and not access_allowed():
             self.running = False
             return 'Acceso inactivo. Entradas pausadas.'
-        # Revalidar tras las consultas de saldo, posición y libro.
+        # Revalidar con las mismas reglas de confirmación de la ronda.
         latest = self.feed.signal(market)
-        now = utcnow()
-        if (latest.get('candidate') not in (None, side) or latest.get('ut_direction') != side
-                or not engine._round_opening_crosscheck({},side,latest,market,now)
-                or engine.get_seconds_remaining(market)<=0
-                or time.monotonic()-fresh['at']>5):
+        remaining = engine.get_seconds_remaining(market)
+        if (latest.get('data_valid') is not True or remaining is None or remaining <= 0
+                or time.monotonic() - fresh['at'] > 5):
             return 'La señal o el libro cambió; esperando lectura vigente.'
+        row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (market['ticker'],)).fetchone()
+        state = json.loads(row[0]) if row else {}
+        if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
+            return 'Esperando señal vigente confirmada de la ronda.'
+        engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
+        if state.get('active_direction') != side:
+            return 'La señal cambió; esperando lectura vigente.'
+        if not entry_window_allowed(market, self.settings):return 'Fuera de ventana de compra configurada.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
@@ -2510,6 +2579,40 @@ body{background:radial-gradient(ellipse at 30% 5%,#203b76,#101b3c 48%,#090f24 10
 
 .sidebar .mini-radar .goal-orbit{inset:0;z-index:4;animation:sweep 3s linear infinite;filter:drop-shadow(0 0 5px #ffd36b);overflow:visible}
 .sidebar .mini-radar .goal-orbit svg{overflow:visible}
+
+/* Paleta oscura */
+:root{color-scheme:dark;--bg:#030c19;--panel:#091727;--blue:#10283b;--muted:#a8bbce;--gold:#f6ce79;--text:#f1f6fa;--line:#38546a;--green:#56e9c8}
+html,body{background:var(--bg);color:var(--text)}
+body{background:radial-gradient(ellipse 55% 360px at 48% 0,#0c2938,transparent),#030c19}
+.sidebar,.panel,.topbar,.summary>article:nth-child(2),.radar-panel{background:linear-gradient(155deg,#0a192b,#061322 84%) padding-box,linear-gradient(135deg,#e4c47c,#675a42 35%,#384959 75%,#be9d5e) border-box;border-color:transparent;box-shadow:0 4px 14px #0106114d}
+.sidebar{background:radial-gradient(ellipse 46% 158px at 50% 50px,#07435899,transparent),linear-gradient(#041322,#04101e);border-color:#a88b55}
+.sidebar .jc-brand-logo{filter:drop-shadow(0 3px 9px #02060b88)}
+.sidebar .nav button,button:not(.primary):not(.danger),.chip,.section-title{border-color:#42647e;background:linear-gradient(145deg,#0b2034,#061221);box-shadow:none;text-shadow:none}
+.sidebar .nav button.active,.nav button.active{color:#ffdf93;background:linear-gradient(115deg,#3e311c,#191e21);border-color:#f0c46f}
+.sidebar .nav button.active span,.section-title b,.panel h2,.summary>article:nth-child(2) h2{color:var(--gold)}
+.section-title{background:#081625}
+.panel h2{background:transparent;border-bottom-color:#1e3547}
+.radar-sub,.label,.muted,.topbar small,.brand small{color:var(--muted)}
+.feed-notice,.notice{background:#d7a94710;border-color:#94744280;color:#f9dc9f}
+.chip{background:#071625;color:#d7e5ee;border-color:#3a566e}
+.sidebar .mini-radar{background:radial-gradient(circle,#083343,#04121f);box-shadow:0 0 0 3px #163343,0 0 18px #0caba827}
+.sidebar .mini-radar .ring-progress{background:conic-gradient(var(--ring-color) var(--ring-progress),#1d3d50 var(--ring-progress))}
+.radar-panel .radar{border-color:#f8cc78;background:radial-gradient(circle,transparent 45%,#24d2c7 45.5%,transparent 46.2% 54%,#116568 54.5%,transparent 55.2% 65%,#10515d 65.5%,transparent 66.2%),radial-gradient(circle,#06434c,#032330 39%,#02101e 71%);box-shadow:0 0 0 4px #030c16,0 0 0 7px #19374c,0 0 30px #0d9d9a20,inset 0 0 18px #010911}
+.radar::before,.radar::after{background:#36c2b852}
+.radar .radar-core,.radar.waiting:not(.closed-win) .radar-core{background:#041221;border-color:#43ead9;box-shadow:0 0 22px #10e4cc4d}
+.radar .sweep{background:conic-gradient(transparent 0deg 278deg,#06a69a0a 283deg,#17d8ad55 325deg,#ecc67477 352deg,#ffe4a1 359deg,transparent 360deg)}
+.radar-scan-waves i{border-color:#46cfbf;box-shadow:0 0 5px #39f8d855}
+.position,.position-money>div,.price-chart .body,.table-wrap{background:transparent}
+.position hr,td,th,.field,.topbar>div{border-color:#24394b}
+.panel input:not([type=checkbox]):not([type=radio]),.panel select,.panel textarea,.chart-quotes>div,.metrics>div,.kalshi-probs>div,th{background:#061322;border-color:#29485c;color:#eaf4fa;box-shadow:none}
+.panel input:focus,.panel select:focus{border-color:var(--gold)}
+#roundPriceCanvas,.strength{background:#04111e}
+.controls button,button.primary,button.danger{box-shadow:none}
+button.primary{background:linear-gradient(110deg,#dfae49,#f7d581);border-color:#efca7e;color:#0b1724}
+button.danger{background:#381d29;border-color:#8c414d;color:#ff9aa6}
+button:disabled{filter:none}
+#kalshiUp{color:var(--green)}
+#kalshiDown{color:#ff8295}
 </style>
 </head>
 <body>
@@ -2546,7 +2649,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <span class="goal-orbit" aria-hidden="true"><svg viewBox="0 0 202 202"><defs><linearGradient id="goalSweepGold" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#e9b846" stop-opacity="0"/><stop offset=".55" stop-color="#f4c75a"/><stop offset="1" stop-color="#fff4c5"/></linearGradient></defs><path d="M 5.20 89.37 L 5.36 87.98 L 5.53 86.59 L 5.72 85.20 L 5.93 83.82 L 6.15 82.43 L 6.39 81.05 L 6.64 79.67 L 6.92 78.30 L 7.21 76.92 L 7.53 75.55 L 7.86 74.19 L 8.21 72.82 L 8.58 71.47 L 8.96 70.11 L 9.37 68.76 L 9.79 67.42 L 10.24 66.08 L 10.70 64.74 L 11.18 63.42 L 11.68 62.09 L 12.20 60.78 L 12.74 59.47 L 13.29 58.17 L 13.86 56.87 L 14.46 55.58 L 15.07 54.30 L 15.70 53.03 L 16.34 51.76 L 17.01 50.51 L 17.69 49.26 L 18.39 48.02 L 19.11 46.79 L 19.85 45.57 L 20.61 44.36 L 21.38 43.15 L 22.17 41.96 L 22.98 40.78 L 23.80 39.61 L 24.64 38.45 L 25.50 37.30 L 26.38 36.17 L 27.27 35.04 L 28.18 33.93 L 29.10 32.83 L 30.04 31.74 L 31.00 30.66 L 31.97 29.60 L 32.96 28.55 L 33.97 27.51 L 34.99 26.49 L 36.02 25.48 L 37.07 24.48 L 38.14 23.50 L 39.22 22.54 L 40.31 21.58 L 41.42 20.65 L 42.55 19.73 L 43.68 18.82 L 44.84 17.93 L 46.00 17.05 L 47.18 16.19 L 48.37 15.35 L 49.57 14.52 L 50.79 13.71 L 52.02 12.92 L 53.26 12.14 L 54.51 11.38 L 55.78 10.64 L 57.06 9.92 L 58.35 9.21 L 59.65 8.52 L 60.96 7.85 L 62.28 7.20 L 63.61 6.56 L 64.95 5.95 L 66.30 5.35 L 67.66 4.77 L 69.03 4.21 L 70.41 3.67 L 71.80 3.15 L 73.20 2.65 L 74.60 2.17 L 76.02 1.71 L 77.44 1.27 L 78.87 0.84 L 80.30 0.44 L 81.74 0.06 L 83.19 -0.30 L 84.65 -0.64 L 86.11 -0.96 L 87.58 -1.26 L 89.05 -1.54 L 90.53 -1.79 L 92.01 -2.03 L 93.50 -2.24 L 94.99 -2.44 L 96.49 -2.61 L 97.99 -2.76 L 99.49 -2.89 L 101.00 -3.00 L 101.00 13.00 L 99.72 12.91 L 98.44 12.84 L 97.16 12.79 L 95.88 12.76 L 94.59 12.75 L 93.30 12.76 L 92.01 12.78 L 90.73 12.83 L 89.44 12.89 L 88.15 12.97 L 86.86 13.08 L 85.57 13.20 L 84.28 13.34 L 82.99 13.50 L 81.70 13.68 L 80.42 13.88 L 79.13 14.10 L 77.85 14.33 L 76.57 14.59 L 75.30 14.86 L 74.02 15.16 L 72.75 15.47 L 71.49 15.81 L 70.22 16.16 L 68.96 16.53 L 67.71 16.92 L 66.46 17.33 L 65.22 17.76 L 63.98 18.21 L 62.74 18.67 L 61.52 19.16 L 60.29 19.66 L 59.08 20.18 L 57.87 20.72 L 56.67 21.28 L 55.48 21.86 L 54.29 22.45 L 53.11 23.07 L 51.94 23.70 L 50.78 24.35 L 49.63 25.01 L 48.48 25.70 L 47.35 26.40 L 46.22 27.12 L 45.11 27.86 L 44.00 28.61 L 42.91 29.38 L 41.82 30.17 L 40.75 30.98 L 39.69 31.80 L 38.64 32.64 L 37.60 33.49 L 36.58 34.36 L 35.56 35.25 L 34.56 36.15 L 33.57 37.07 L 32.60 38.00 L 31.63 38.95 L 30.68 39.91 L 29.75 40.89 L 28.83 41.88 L 27.92 42.89 L 27.03 43.91 L 26.15 44.95 L 25.29 45.99 L 24.44 47.06 L 23.61 48.13 L 22.79 49.22 L 21.99 50.32 L 21.21 51.44 L 20.44 52.57 L 19.69 53.71 L 18.95 54.86 L 18.23 56.02 L 17.53 57.20 L 16.85 58.38 L 16.18 59.58 L 15.54 60.79 L 14.91 62.00 L 14.29 63.23 L 13.70 64.47 L 13.13 65.72 L 12.57 66.98 L 12.03 68.24 L 11.51 69.52 L 11.01 70.80 L 10.54 72.09 L 10.08 73.39 L 9.64 74.70 L 9.22 76.01 L 8.82 77.33 L 8.44 78.66 L 8.08 80.00 L 7.74 81.34 L 7.43 82.68 L 7.13 84.04 L 6.86 85.39 L 6.62 86.75 L 6.39 88.12 L 6.20 89.49 Z" fill="url(#goalSweepGold)"/></svg></span>
 <strong>0%</strong>
 <span class="goal-amount" id="goalAmount"></span>
-<small id="goalStatus">OBJETIVO ACUMULADO</small>
+<small id="goalStatus">EFECTIVIDAD</small>
 </div>
 <svg class="pulse-line" viewBox="0 0 160 22" aria-hidden="true" style="overflow:hidden"><defs><linearGradient id="jcSweepLight" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#52e8ae" stop-opacity="0"/><stop offset=".30" stop-color="#52e8ae" stop-opacity=".18"/><stop offset=".65" stop-color="#73efbd" stop-opacity=".95"/><stop offset=".82" stop-color="#91ffd0"/><stop offset="1" stop-color="#52e8ae" stop-opacity="0"/></linearGradient><mask id="jcFixedWave" maskUnits="userSpaceOnUse" x="0" y="0" width="160" height="22"><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="white" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round"/></mask></defs><path d="M0 11 H15 L18 9 L20 12 L23 11 H27 L29 8 L31 15 L33 5 L35 14 L37 9 L40 11 H56 L58 8 L60 15 L62 5 L64 14 L66 9 L69 11 H85 L87 8 L89 15 L91 5 L93 14 L95 9 L98 11 H114 L116 8 L118 15 L120 5 L122 14 L124 9 L127 11 H143 L145 8 L147 15 L149 5 L151 14 L153 9 L156 11 H160" fill="none" stroke="#5ba69a" stroke-opacity=".22" stroke-width=".85"/><g mask="url(#jcFixedWave)"><rect x="-48" y="0" width="48" height="22" fill="url(#jcSweepLight)"><animate attributeName="x" values="-48;160;160" keyTimes="0;.78;1" dur="2.2s" repeatCount="indefinite"/></rect></g></svg><footer>
 <span class="gold" id="executionFooter">ENTORNO REAL</span>
@@ -2586,7 +2689,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <div class="top-controls body" style="padding-top:0;padding-bottom:0">
 <span class="chip">MERCADO<span class="gold" id="marketLabel"> · ESPERANDO</span>
 </span>
-<span class="chip">LÍMITE DE ENTRADA <b id="entryLimit">60 ¢</b>
+<span class="chip">LÍMITE DE ENTRADA <b id="entryLimit">1–60 ¢</b>
 </span>
 </div>
 <div class="radar paused waiting" id="radar">
@@ -2747,9 +2850,14 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <article class="panel">
 <h2>Precios y protección</h2>
 <div class="body">
+<div class="field"><label>Comprar a partir del minuto<small>Desactivado: permite comprar desde el inicio de la ronda.</small></label><select name="entryStart"><option value="0">Desactivado</option><option value="1">Minuto 1</option><option value="2">Minuto 2</option><option value="3">Minuto 3</option><option value="4">Minuto 4</option><option value="5">Minuto 5</option><option value="6">Minuto 6</option><option value="7">Minuto 7</option><option value="8">Minuto 8</option><option value="9">Minuto 9</option><option value="10">Minuto 10</option><option value="11">Minuto 11</option><option value="12">Minuto 12</option><option value="13">Minuto 13</option><option value="14">Minuto 14</option></select></div>
+<div class="field">
+<label>Precio mínimo de compra (¢)</label>
+<select name="minEntry"><option value="0">Desactivado</option><option value="1">1%</option><option value="2">2%</option><option value="3">3%</option><option value="4">4%</option><option value="5">5%</option><option value="6">6%</option><option value="7">7%</option><option value="8">8%</option><option value="9">9%</option><option value="10">10%</option><option value="11">11%</option><option value="12">12%</option><option value="13">13%</option><option value="14">14%</option><option value="15">15%</option><option value="16">16%</option><option value="17">17%</option><option value="18">18%</option><option value="19">19%</option><option value="20">20%</option><option value="21">21%</option><option value="22">22%</option><option value="23">23%</option><option value="24">24%</option><option value="25">25%</option><option value="26">26%</option><option value="27">27%</option><option value="28">28%</option><option value="29">29%</option><option value="30">30%</option><option value="31">31%</option><option value="32">32%</option><option value="33">33%</option><option value="34">34%</option><option value="35">35%</option><option value="36">36%</option><option value="37">37%</option><option value="38">38%</option><option value="39">39%</option><option value="40">40%</option><option value="41">41%</option><option value="42">42%</option><option value="43">43%</option><option value="44">44%</option><option value="45">45%</option><option value="46">46%</option><option value="47">47%</option><option value="48">48%</option><option value="49">49%</option><option value="50">50%</option><option value="51">51%</option><option value="52">52%</option><option value="53">53%</option><option value="54">54%</option><option value="55">55%</option><option value="56">56%</option><option value="57">57%</option><option value="58">58%</option><option value="59">59%</option><option value="60">60%</option><option value="61">61%</option><option value="62">62%</option><option value="63">63%</option><option value="64">64%</option><option value="65">65%</option><option value="66">66%</option><option value="67">67%</option><option value="68">68%</option><option value="69">69%</option><option value="70">70%</option><option value="71">71%</option><option value="72">72%</option><option value="73">73%</option><option value="74">74%</option><option value="75">75%</option><option value="76">76%</option><option value="77">77%</option><option value="78">78%</option><option value="79">79%</option><option value="80">80%</option><option value="81">81%</option><option value="82">82%</option><option value="83">83%</option><option value="84">84%</option><option value="85">85%</option><option value="86">86%</option><option value="87">87%</option><option value="88">88%</option><option value="89">89%</option><option value="90">90%</option><option value="91">91%</option><option value="92">92%</option><option value="93">93%</option><option value="94">94%</option><option value="95">95%</option><option value="96">96%</option><option value="97">97%</option><option value="98">98%</option><option value="99">99%</option></select>
+</div>
 <div class="field">
 <label>Precio máximo de compra (¢)</label>
-<input type="number" name="maxEntry" value="60" min="1" max="99" required>
+<select name="maxEntry"><option value="99">Desactivado</option><option value="1">1%</option><option value="2">2%</option><option value="3">3%</option><option value="4">4%</option><option value="5">5%</option><option value="6">6%</option><option value="7">7%</option><option value="8">8%</option><option value="9">9%</option><option value="10">10%</option><option value="11">11%</option><option value="12">12%</option><option value="13">13%</option><option value="14">14%</option><option value="15">15%</option><option value="16">16%</option><option value="17">17%</option><option value="18">18%</option><option value="19">19%</option><option value="20">20%</option><option value="21">21%</option><option value="22">22%</option><option value="23">23%</option><option value="24">24%</option><option value="25">25%</option><option value="26">26%</option><option value="27">27%</option><option value="28">28%</option><option value="29">29%</option><option value="30">30%</option><option value="31">31%</option><option value="32">32%</option><option value="33">33%</option><option value="34">34%</option><option value="35">35%</option><option value="36">36%</option><option value="37">37%</option><option value="38">38%</option><option value="39">39%</option><option value="40">40%</option><option value="41">41%</option><option value="42">42%</option><option value="43">43%</option><option value="44">44%</option><option value="45">45%</option><option value="46">46%</option><option value="47">47%</option><option value="48">48%</option><option value="49">49%</option><option value="50">50%</option><option value="51">51%</option><option value="52">52%</option><option value="53">53%</option><option value="54">54%</option><option value="55">55%</option><option value="56">56%</option><option value="57">57%</option><option value="58">58%</option><option value="59">59%</option><option value="60" selected>60%</option><option value="61">61%</option><option value="62">62%</option><option value="63">63%</option><option value="64">64%</option><option value="65">65%</option><option value="66">66%</option><option value="67">67%</option><option value="68">68%</option><option value="69">69%</option><option value="70">70%</option><option value="71">71%</option><option value="72">72%</option><option value="73">73%</option><option value="74">74%</option><option value="75">75%</option><option value="76">76%</option><option value="77">77%</option><option value="78">78%</option><option value="79">79%</option><option value="80">80%</option><option value="81">81%</option><option value="82">82%</option><option value="83">83%</option><option value="84">84%</option><option value="85">85%</option><option value="86">86%</option><option value="87">87%</option><option value="88">88%</option><option value="89">89%</option><option value="90">90%</option><option value="91">91%</option><option value="92">92%</option><option value="93">93%</option><option value="94">94%</option><option value="95">95%</option><option value="96">96%</option><option value="97">97%</option><option value="98">98%</option></select>
 </div>
 <div class="field">
 <label>Tomar profit (%)<small>Porcentaje del contrato en Kalshi: 90% = vender a 90¢ o más. Se aplica al guardar, también a posiciones abiertas.</small></label>
@@ -2757,12 +2865,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 <div class="field">
 <label>Stop loss (%)<small>Porcentaje de pérdida sobre lo pagado; 0 desactiva.</small></label>
-<select name="sl"><option value="0">Desactivado</option><option value="5">−5%</option><option value="10">−10%</option><option value="15">−15%</option><option value="20">−20%</option><option value="25">−25%</option><option value="30">−30%</option><option value="40">−40%</option><option value="50">−50%</option><option value="60">−60%</option><option value="70">−70%</option><option value="80">−80%</option><option value="85">−85%</option><option value="90">−90%</option><option value="95">−95%</option><option value="100">−100%</option></select>
-</div>
-<div class="field">
-<label>Cerrar por señal contraria<small>Ajuste de salida; no fija la dirección del cerebro</small>
-</label>
-<input type="checkbox" name="reverse" checked>
+<select name="sl"><option value="0">Desactivado</option><option value="5">−5%</option><option value="10">−10%</option><option value="15">−15%</option><option value="20">−20%</option><option value="25">−25%</option><option value="30">−30%</option><option value="40">−40%</option><option value="50" selected>−50%</option><option value="60">−60%</option><option value="70">−70%</option><option value="80">−80%</option><option value="85">−85%</option><option value="90">−90%</option><option value="95">−95%</option><option value="100">−100%</option></select>
 </div>
 <input type="hidden" name="fee" value="2">
 </div>
@@ -2868,7 +2971,7 @@ const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,
 $('.radar-emblem').src=$('.jc-brand-logo').src;
 const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
-const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',reverse:'close_on_reverse',fee:'fee_cents_per_contract'};
+const names={entryStart:'entry_start_minute',balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',minEntry:'min_entry_cents',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',fee:'fee_cents_per_contract'};
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
 let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
@@ -2911,12 +3014,13 @@ function martingalePreview(){
 }
 form.oninput=()=>{dirty=true;$('#savedState').textContent='CAMBIOS SIN GUARDAR';martingalePreview()};
 form.onsubmit=e=>{
-  e.preventDefault();const cfg={};
-  for(const name of ['goal','riskPct','entries','maxEntry','tp','sl','reverse','martingale','martingaleLevels','martingaleInitial']){
+  e.preventDefault();const cfg={close_on_reverse:false};
+  for(const name of ['entryStart','goal','riskPct','entries','minEntry','maxEntry','tp','sl','martingale','martingaleLevels','martingaleInitial']){
     const el=form.elements[name];
     if(!el.disabled)cfg[names[name]]=el.type==='checkbox'?el.checked:Number(el.value);
   }
   if(!form.elements.balance.disabled)cfg.starting_balance=Number(form.elements.balance.value);
+  if(cfg.min_entry_cents>cfg.max_entry_cents){toast('El precio mínimo no puede superar el máximo.');return}
   action('settings',cfg);
 };
 $('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
@@ -3153,16 +3257,18 @@ function paintRoundPrice(state,fresh,frame,nearClose=false){
   }
 }
 if(typeof ResizeObserver!=='undefined' && $('#roundPriceCanvas'))new ResizeObserver(()=>drawRoundPrice(current)).observe($('#roundPriceCanvas'));
-function updateGoalRing(realized,goal){
+function updateGoalRing(stats){
   const indicator=$('.mini-radar');
-  const progress=goal>0?Math.max(0,Math.min(100,realized/goal*100)):0;
+  const wins=Number(stats?.wins||0), losses=Number(stats?.losses||0), total=wins+losses;
+  const progress=total?wins/total*100:0;
   indicator.style.setProperty('--ring-progress',progress+'%');
   indicator.style.setProperty('--goal-angle',progress*3.6+'deg');
-  indicator.classList.toggle('goal-in-progress',progress>0&&progress<100);
-  indicator.classList.toggle('goal-reached',progress>=100);
-  setText($('.mini-radar strong'),(progress<100?Math.floor(progress):100)+'%');
-  setText($('#goalAmount'),goal>0?money(realized)+' de '+money(goal):'');
-  setText($('#goalStatus'),progress>=100?'META ALCANZADA':'OBJETIVO ACUMULADO');
+  indicator.style.setProperty('--ring-color',total?'#39e6a0':'var(--gold)');
+  indicator.querySelector('.ring-progress').style.background=total?'conic-gradient(#39e6a0 '+progress+'%, #ef5350 '+progress+'%)':'';
+  setText($('.mini-radar strong'),total?progress.toFixed(0)+'%':'—');
+  setText($('#goalAmount'),total?'WIN '+progress.toFixed(0)+'% · LOSS '+(100-progress).toFixed(0)+'%': 'WIN 0 · LOSS 0');
+  setText($('#goalStatus'),'EFECTIVIDAD');
+  indicator.title='Primera señal por ronda · WIN: '+wins+' · LOSS: '+losses+' · Pendientes: '+Number(stats?.pending||0);
 }
 function showRadarSignal(signal){
   $('#radar').classList.toggle('waiting',!signal);
@@ -3238,8 +3344,8 @@ setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#rada
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
 setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
-setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),s.settings.max_entry_cents+' ¢');setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
-let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.totals.realized,s.settings.daily_goal_dollars);
+setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),(s.settings.max_entry_cents===99?(s.settings.min_entry_cents?'≥'+s.settings.min_entry_cents+' ¢':'Sin límites'):(s.settings.min_entry_cents?s.settings.min_entry_cents+'–':'≤')+s.settings.max_entry_cents+' ¢'));setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
+let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
   const target=p.tp_pct??s.settings.take_profit_pct;
@@ -3259,7 +3365,7 @@ $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d
 setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
 setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
-if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?10:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
+if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?50:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
 setRows($('#entriesRows'),s.trades.map(t=>'<tr><td>'+localtime(t.opened)+'</td><td>'+esc(t.ticker)+'</td><td>'+esc(t.side)+'</td><td>'+t.quantity+'</td><td>'+cents(t.entry)+'</td><td>'+esc(t.reason||'ABIERTA')+(t.closed?' · '+money(t.pnl):'')+'</td></tr>').join(''));$('#entriesEmpty').classList.toggle('hidden',s.trades.length>0);
 setRows($('#logs'),s.events.map(e=>'<tr><td>'+localtime(e.at)+'</td><td>'+esc(e.kind)+'</td><td>'+esc(e.message)+'</td></tr>').join(''));
