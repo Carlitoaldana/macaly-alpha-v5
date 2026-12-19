@@ -861,7 +861,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 API = 'https://external-api.kalshi.com/trade-api/v2'
-DEFAULTS = dict(entry_start_minute=0, contracts=1, min_entry_cents=0, max_entry_cents=60,
+DEFAULTS = dict(contracts=1, min_entry_cents=0, max_entry_cents=60,
                 take_profit_pct=90, stop_loss_pct=50,
                 max_entries_round=1, daily_goal_dollars=50,
                 max_trade_dollars=10, starting_balance=50,
@@ -894,7 +894,7 @@ def dumps(value):
 def valid_settings(raw):
     if not isinstance(raw, dict) or set(raw) != set(DEFAULTS):
         raise ValueError('Envía todos los ajustes; hay campos desconocidos o ausentes.')
-    bounds = {'entry_start_minute':(0,14), 'contracts':(1,1000), 'min_entry_cents':(0,99), 'max_entry_cents':(1,99),
+    bounds = {'contracts':(1,1000), 'min_entry_cents':(0,99), 'max_entry_cents':(1,99),
               'take_profit_pct':(0,100), 'stop_loss_pct':(0,100),
               'max_entries_round':(1,100),
               'daily_goal_dollars':(0,100000),
@@ -915,15 +915,6 @@ def valid_settings(raw):
     if out['min_entry_cents'] > out['max_entry_cents']:
         raise ValueError('El precio mínimo no puede superar el máximo.')
     return out
-
-def entry_window_allowed(market, settings):
-    try:
-        close = datetime.fromisoformat(str(market['close_time']).replace('Z', '+00:00'))
-        left = (close - utcnow()).total_seconds()
-        elapsed = 900 - left
-        return left > 0 and settings['entry_start_minute'] * 60 <= elapsed
-    except (KeyError, TypeError, ValueError):
-        return False
 
 def round_price_chart(market, signal, previous):
     """Build a display series from one validated price source at a time."""
@@ -1301,7 +1292,6 @@ class Bot:
             return 'Libro atrasado; esperando datos actuales.'
         actual=engine.get_seconds_remaining(market)
         if actual is None or actual<=0:return 'Fuera de ventana de entrada.'
-        if not entry_window_allowed(market, s):return 'Esperando ventana de compra configurada.'
         total=self.totals()
         if s['daily_goal_dollars'] and total['accumulated']>=s['daily_goal_dollars']:
             return 'Meta de ganancia acumulada alcanzada.'
@@ -1979,7 +1969,6 @@ class ConnectedBot(Bot):
         engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
         if state.get('active_direction') != side:
             return 'La señal cambió; esperando lectura vigente.'
-        if not entry_window_allowed(market, self.settings):return 'Fuera de ventana de compra configurada.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
         return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
@@ -2850,7 +2839,6 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <article class="panel">
 <h2>Precios y protección</h2>
 <div class="body">
-<div class="field"><label>Comprar a partir del minuto<small>Desactivado: permite comprar desde el inicio de la ronda.</small></label><select name="entryStart"><option value="0">Desactivado</option><option value="1">Minuto 1</option><option value="2">Minuto 2</option><option value="3">Minuto 3</option><option value="4">Minuto 4</option><option value="5">Minuto 5</option><option value="6">Minuto 6</option><option value="7">Minuto 7</option><option value="8">Minuto 8</option><option value="9">Minuto 9</option><option value="10">Minuto 10</option><option value="11">Minuto 11</option><option value="12">Minuto 12</option><option value="13">Minuto 13</option><option value="14">Minuto 14</option></select></div>
 <div class="field">
 <label>Precio mínimo de compra (¢)</label>
 <select name="minEntry"><option value="0">Desactivado</option><option value="1">1%</option><option value="2">2%</option><option value="3">3%</option><option value="4">4%</option><option value="5">5%</option><option value="6">6%</option><option value="7">7%</option><option value="8">8%</option><option value="9">9%</option><option value="10">10%</option><option value="11">11%</option><option value="12">12%</option><option value="13">13%</option><option value="14">14%</option><option value="15">15%</option><option value="16">16%</option><option value="17">17%</option><option value="18">18%</option><option value="19">19%</option><option value="20">20%</option><option value="21">21%</option><option value="22">22%</option><option value="23">23%</option><option value="24">24%</option><option value="25">25%</option><option value="26">26%</option><option value="27">27%</option><option value="28">28%</option><option value="29">29%</option><option value="30">30%</option><option value="31">31%</option><option value="32">32%</option><option value="33">33%</option><option value="34">34%</option><option value="35">35%</option><option value="36">36%</option><option value="37">37%</option><option value="38">38%</option><option value="39">39%</option><option value="40">40%</option><option value="41">41%</option><option value="42">42%</option><option value="43">43%</option><option value="44">44%</option><option value="45">45%</option><option value="46">46%</option><option value="47">47%</option><option value="48">48%</option><option value="49">49%</option><option value="50">50%</option><option value="51">51%</option><option value="52">52%</option><option value="53">53%</option><option value="54">54%</option><option value="55">55%</option><option value="56">56%</option><option value="57">57%</option><option value="58">58%</option><option value="59">59%</option><option value="60">60%</option><option value="61">61%</option><option value="62">62%</option><option value="63">63%</option><option value="64">64%</option><option value="65">65%</option><option value="66">66%</option><option value="67">67%</option><option value="68">68%</option><option value="69">69%</option><option value="70">70%</option><option value="71">71%</option><option value="72">72%</option><option value="73">73%</option><option value="74">74%</option><option value="75">75%</option><option value="76">76%</option><option value="77">77%</option><option value="78">78%</option><option value="79">79%</option><option value="80">80%</option><option value="81">81%</option><option value="82">82%</option><option value="83">83%</option><option value="84">84%</option><option value="85">85%</option><option value="86">86%</option><option value="87">87%</option><option value="88">88%</option><option value="89">89%</option><option value="90">90%</option><option value="91">91%</option><option value="92">92%</option><option value="93">93%</option><option value="94">94%</option><option value="95">95%</option><option value="96">96%</option><option value="97">97%</option><option value="98">98%</option><option value="99">99%</option></select>
@@ -2971,7 +2959,7 @@ const $=s=>document.querySelector(s),esc=v=>String(v??'—').replace(/[&<>"']/g,
 $('.radar-emblem').src=$('.jc-brand-logo').src;
 const money=v=>v==null?'—':new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(v),cents=v=>v==null?'—':Number(v).toFixed(1)+'¢';
 const localtime=v=>v?new Date(v).toLocaleTimeString('es-US',{timeZone:'America/New_York',hour12:true}):'—';
-const names={entryStart:'entry_start_minute',balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',minEntry:'min_entry_cents',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',fee:'fee_cents_per_contract'};
+const names={balance:'starting_balance',goal:'daily_goal_dollars',contracts:'contracts',maxTrade:'max_trade_dollars',riskPct:'risk_pct',martingale:'martingale_enabled',martingaleLevels:'martingale_levels',martingaleInitial:'martingale_initial',entries:'max_entries_round',minEntry:'min_entry_cents',maxEntry:'max_entry_cents',tp:'take_profit_pct',sl:'stop_loss_pct',fee:'fee_cents_per_contract'};
 const titles={resumen:'Resumen',operacion:'Operación y ajustes',entradas:'Entradas',registro:'Registro',senal:'Señal',conexion:'Conexión'};
 let dirty=false,loaded=false,current=null,pending=null,sequence=0,acknowledged=new Set(),endAt=null;
 function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*')}
@@ -3015,7 +3003,7 @@ function martingalePreview(){
 form.oninput=()=>{dirty=true;$('#savedState').textContent='CAMBIOS SIN GUARDAR';martingalePreview()};
 form.onsubmit=e=>{
   e.preventDefault();const cfg={close_on_reverse:false};
-  for(const name of ['entryStart','goal','riskPct','entries','minEntry','maxEntry','tp','sl','martingale','martingaleLevels','martingaleInitial']){
+  for(const name of ['goal','riskPct','entries','minEntry','maxEntry','tp','sl','martingale','martingaleLevels','martingaleInitial']){
     const el=form.elements[name];
     if(!el.disabled)cfg[names[name]]=el.type==='checkbox'?el.checked:Number(el.value);
   }
