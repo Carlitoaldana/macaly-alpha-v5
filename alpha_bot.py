@@ -663,7 +663,7 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     return candidate
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """Confirm once per round, using new, timestamped observations."""
+    """Keep the first signal for history and confirm reversals before entry."""
     state["entry_signal_ready"] = False
     signal = signal or {}
     def clear_pending():
@@ -680,7 +680,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    if not _direction_consistent(candidate, signal):
+    if not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
     source = signal.get("price_source")
@@ -714,22 +714,24 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         samples.append({"at":observed,"price":price,"source":source})
     state["fresh_samples"] = samples[-12:]
     _review_active_retention(state, signal, seconds_left, now)
-    first = state.get("first_direction")
-    if first in ("UP", "DOWN"):
-        # A confirmed direction stays visible. Only current supporting evidence
-        # can authorize a new entry; an opposite candidate never flips it.
-        state["active_direction"] = first
-        if candidate != first:
-            state["opening_conflict"] = "Señal " + first + " sin respaldo actual"
-            state["retention_warning"] = state["opening_conflict"]
-            return
+    active = state.get("active_direction")
+    if state.get("position_open"):
+        clear_pending()
+        return
+    if active in ("UP", "DOWN") and candidate is None:
+        clear_pending()
+        state["opening_conflict"] = f"Señal {active} sin respaldo actual"
+        state["retention_warning"] = state["opening_conflict"]
+        return
+    if active in ("UP", "DOWN") and candidate == active:
+        clear_pending()
         # Do not buy if the source changed, or the new round-local price
         # is moving sharply against the confirmed side despite historical indicators.
-        sign = 1 if first == "UP" else -1
+        sign = 1 if active == "UP" else -1
         prior = next((x for x in samples if observed-x["at"] >= SIGNAL_CONFIRM_INTERVAL), None)
         atr = _plan_number(signal.get("atr")) or 0.0
         if prior is None or sign*(price-prior["price"]) < -max(0.01, 0.10*atr):
-            state["opening_conflict"] = "Esperando respaldo actual de " + first
+            state["opening_conflict"] = "Esperando respaldo actual de " + active
             state["retention_warning"] = state["opening_conflict"]
             return
         state["entry_signal_ready"] = True
@@ -739,6 +741,8 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         return
     if state.get("pending_since") is not None and observed-state["pending_since"] > SIGNAL_CONFIRM_MAX_GAP:
         clear_pending()
+    if active in ("UP", "DOWN"):
+        state["retention_warning"] = f"Confirmando giro a {candidate}"
     previous = state.get("last_confirmation_observed")
     if (state.get("pending_direction") != candidate or state.get("pending_price_source") != source
             or previous is None or observed-previous > SIGNAL_CONFIRM_MAX_GAP
@@ -764,10 +768,11 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         if observed-state["pending_since"] >= SIGNAL_CONFIRM_MAX_GAP:
             clear_pending()
         return
-    state.update(active_direction=candidate, active_since=now, first_direction=candidate,
-                 first_signal_time=now, first_signal_seconds=seconds_left,
-                 first_signal_price=(get_yes_ask(market) if candidate == "UP" else get_no_ask(market)),
-                 entry_signal_ready=True, opening_conflict=None)
+    if state.get("first_direction") is None:
+        state.update(first_direction=candidate, first_signal_time=now, first_signal_seconds=seconds_left,
+                     first_signal_price=get_yes_ask(market) if candidate == "UP" else get_no_ask(market))
+    state.update(active_direction=candidate, active_since=now, entry_signal_ready=True,
+                 opening_conflict=None, retention_warning=None)
     clear_pending()
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
@@ -1384,6 +1389,7 @@ class Bot:
                 # purchase. Trade counts, open positions and their exits stay intact.
                 state = engine.new_round_state(market['ticker'], remaining)
                 state['engine_revision'] = SIGNAL_ENGINE_REVISION
+            state["position_open"] = bool(self.positions())
             engine._confirmation_without_trace(state,sig.get('candidate'),market,remaining,utcnow(),sig)
             self.db.execute('INSERT OR REPLACE INTO rounds VALUES (?,?)',(market['ticker'],dumps(state)))
             self._signal_stats_init()
@@ -1939,6 +1945,7 @@ class ConnectedBot(Bot):
         state = json.loads(row[0]) if row else {}
         if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
             return 'Esperando señal vigente confirmada de la ronda.'
+        if self.positions():return 'Gestión de posición abierta.'
         engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
         if state.get('active_direction') != side or not state.get('entry_signal_ready'):
             return 'La señal cambió; esperando lectura vigente.'
