@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_signal_v463_round_confirmation"
+SIGNAL_ENGINE_REVISION = "btc33_round_local_v1"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -231,8 +231,9 @@ def _indicator_frame(df):
     x["ema9"] = close.ewm(span=9, adjust=False).mean()
     x["ema21"] = close.ewm(span=21, adjust=False).mean()
     delta = close.diff(); gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
-    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    al = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    # Inicialización con los cambios disponibles de esta ronda, sin rellenar con la anterior.
+    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
+    al = loss.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
     rs = ag / al.replace(0, np.nan)
     rsi = 100 - 100 / (1 + rs)
     rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
@@ -241,7 +242,7 @@ def _indicator_frame(df):
     e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
     x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
     prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
-    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=1).mean()
     up=high.diff(); dn=-low.diff(); plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
     atr=x["atr"].replace(0,np.nan); pdi=100*plus.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*minus.ewm(alpha=1/14,adjust=False).mean()/atr
     dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
@@ -663,7 +664,16 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     return candidate
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """Keep the first signal for history and confirm reversals before entry."""
+    """Aislar la dirección, las muestras y la confirmación por contrato y apertura."""
+    market = market or {}
+    ticker = market.get("ticker") or state.get("ticker")
+    window = [ticker, str(market.get("open_time")), str(market.get("close_time"))]
+    if state.get("signal_window") != window:
+        position = state.get("position_open", False)
+        state.clear()
+        state.update(new_round_state(ticker, seconds_left))
+        state.update(signal_window=window, engine_revision=SIGNAL_ENGINE_REVISION,
+                     position_open=position)
     state["entry_signal_ready"] = False
     signal = signal or {}
     def clear_pending():
@@ -680,7 +690,13 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    if not _direction_consistent(candidate, signal, state.get("active_direction")):
+    opening = signal.get("round_opening") is True
+    if opening:
+        # El primer precio solo orienta. La segunda lectura debe avanzar en el
+        # mismo sentido respecto del objetivo, con el intervalo original.
+        distance = _plan_number(signal.get("distance"))
+        candidate = ("UP" if distance > 0 else "DOWN" if distance < 0 else None) if distance is not None else None
+    elif not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
     source = signal.get("price_source")
@@ -700,6 +716,9 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando lecturas actuales de esta ronda"
         return
+    if state.get("sample_source") != source:
+        clear_pending()
+        state.update(fresh_samples=[], sample_source=source)
     last_by_source = state.setdefault("last_tick_by_source", {})
     last = last_by_source.get(source)
     if last and (observed < last[0] or (observed == last[0] and price != last[1])):
@@ -710,6 +729,15 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     samples = [x for x in state.get("fresh_samples", [])
                if x.get("source") == source and 0 <= observed-x["at"] <= SIGNAL_CONFIRM_MAX_GAP
                and x["at"] >= opened.timestamp()]
+    # Si la primera lectura coincidió exactamente con el objetivo, puede
+    # servir de punto de partida, nunca de voto UP o DOWN por sí misma.
+    if (opening and candidate and samples and not state.get("pending_direction")
+            and not state.get("active_direction")
+            and abs(samples[0]["price"] - (price-distance)) < 1e-8):
+        start=samples[0]
+        state.update(pending_direction=candidate, pending_count=1, pending_since=start["at"],
+                     pending_last_at=start["at"], pending_price_source=source,
+                     last_confirmation_observed=start["at"], pending_start_price=start["price"])
     if not samples or observed > samples[-1]["at"]:
         samples.append({"at":observed,"price":price,"source":source})
     state["fresh_samples"] = samples[-12:]
@@ -776,13 +804,35 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     clear_pending()
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
-    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
-                                       ut_direction=ut_direction)
-    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
-    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
-                                if live_price is not None else None)
+    """Ningún dato direccional anterior a la apertura llega al motor."""
+    market = market or {}
+    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    start = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    if pd.isna(start) and not pd.isna(end):
+        start = end - pd.Timedelta(minutes=15)
+    obs = _plan_number(getattr(_PRICE_OBSERVATIONS,"values",{}).get(source))
+    price, target = _plan_number(live_price), _plan_number(target)
+    valid = (price is not None and price>0 and target is not None and target>0
+             and obs is not None and not pd.isna(start) and not pd.isna(end)
+             and start.timestamp() <= obs < end.timestamp())
+    sig = dict(price=price, candidate=None, quality="Esperando datos de la ronda",
+               rsi=None, ema=None, distance=None)
+    if valid:
+        local = df.loc[(df["time"] >= start) & (df["time"] <= pd.Timestamp(obs,unit="s",tz="UTC"))
+                       & (df["time"] < end)].copy().reset_index(drop=True)
+        # El momentum de 3 minutos requiere cuatro cierres. Mientras se forma,
+        # usar objetivo y desplazamiento real de la misma fuente en la ronda.
+        if len(local) < 4:
+            distance = price-target
+            side = "UP" if distance>0 else "DOWN" if distance<0 else None
+            sig.update(round_opening=True, candidate=side, distance=distance,
+                       quality="Movimiento de la ronda", atr=None)
+        else:
+            ut = _round_ut_direction(local, ut_live_price, market)
+            sig = _signal_engine_without_trace(local,target,seconds_left,price,
+                                                whale=None,ut_direction=ut)
+    sig.update(price_source=source, data_valid=valid, engine_revision=SIGNAL_ENGINE_REVISION,
+               price_observed_at=obs)
     return sig
 
 
@@ -3365,6 +3415,18 @@ function tick(){
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
   setText($('#chartRoundClock'),remaining);
+  // Borrar la señal vencida aunque el servidor siga esperando la ronda nueva.
+  if(Number.isFinite(endAt) && now>=endAt){
+    showRadarSignal(null);
+    setText($('#signalValidity'),'EN REVISIÓN');
+    setText($('#activeSignal'),'ESPERANDO');
+    setText($('#signalTitle'),'ESPERANDO DATOS');
+    setText($('#signalDirection'),'—');
+    setText($('#signalDetail'),'Esperando la nueva ronda');
+    setText($('#signalFirst'),'—');
+    setText($('#firstSignal'),'—');
+    if(/Señal (UP|DOWN) confirmada/.test(current?.message||'')) setText($('#liveMessage'),'Esperando la nueva ronda');
+  }
   if(current?.updated&&now-Date.parse(current.updated)>15000){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
     setText($('#activeSignal'),'ESPERANDO');
