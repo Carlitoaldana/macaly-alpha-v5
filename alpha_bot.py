@@ -632,7 +632,7 @@ def _direction_consistent(candidate, signal, active=None):
     agree = sum(v == candidate for v in families.values())
     oppose = len(families) - agree
     if active in ("UP", "DOWN") and active != candidate:
-        return agree >= 3 and oppose == 0
+        return agree >= 3 and agree > oppose
     return agree >= 3 and agree > oppose
 
 def _round_opening_crosscheck(state, candidate, signal, market, now):
