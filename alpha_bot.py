@@ -2732,7 +2732,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <strong class="green" id="executionModeLabel">● REAL</strong>
 </div>
 </header>
-<div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
+<div class="feed-notice hidden"><span id="liveMessage"></span></div>
 <div class="section-title">
 <b id="pageNum">01</b>
 <span id="pageTitle">Resumen</span>
@@ -3399,8 +3399,11 @@ const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.runnin
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),active&&s.signal_ready?'CONFIRMADA':(active&&s.target_status||'EN REVISIÓN'));setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
-setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),(s.settings.max_entry_cents===99?(s.settings.min_entry_cents?'≥'+s.settings.min_entry_cents+' ¢':'Sin límites'):(s.settings.min_entry_cents?s.settings.min_entry_cents+'–':'≤')+s.settings.max_entry_cents+' ¢'));setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
+const hideSignalBanner=s.status!=='SIN DATOS' && (!linked || (s.target_note && s.message===s.target_note));
+const noticeText=pauseDetails+positionDetails+(hideSignalBanner?'':(s.message||''));
+$('#liveMessage').parentElement.classList.toggle('hidden',!noticeText.trim());
+setText($('#liveMessage'),noticeText);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+setText($('#radarNotice'),((s.retention!==s.target_note && s.retention)||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),(s.settings.max_entry_cents===99?(s.settings.min_entry_cents?'≥'+s.settings.min_entry_cents+' ¢':'Sin límites'):(s.settings.min_entry_cents?s.settings.min_entry_cents+'–':'≤')+s.settings.max_entry_cents+' ¢'));setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
@@ -3669,8 +3672,6 @@ class Controller:
         result['mode']='REAL'
         if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
-            if result.get('status') != 'SIN DATOS':
-                result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
             result['totals']={k:0 for k in result['totals']}
             result['has_trades']=False
         # Strategy inputs remain server-side, never sent to the terminal.
