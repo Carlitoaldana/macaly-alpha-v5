@@ -1041,23 +1041,14 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     if state.get("position_open"):
         clear_pending()
         return
-    if active in ("UP", "DOWN") and candidate is None:
+    # Conservar la señal vigente en lecturas neutrales y retrocesos.
+    # Un giro candidato sigue su propia confirmación más abajo.
+    if active in ("UP", "DOWN") and candidate in (None, active):
         clear_pending()
-        state["opening_conflict"] = f"Señal {active} sin respaldo actual"
-        state["retention_warning"] = state["opening_conflict"]
-        return
-    if active in ("UP", "DOWN") and candidate == active:
-        clear_pending()
-        # Do not buy if the source changed, or the new round-local price
-        # is moving sharply against the confirmed side despite historical indicators.
-        sign = 1 if active == "UP" else -1
-        prior = next((x for x in samples if observed-x["at"] >= SIGNAL_CONFIRM_INTERVAL), None)
-        atr = _plan_number(signal.get("atr")) or 0.0
-        if prior is None or sign*(price-prior["price"]) < -max(0.01, 0.10*atr):
-            state["opening_conflict"] = "Esperando respaldo actual de " + active
-            state["retention_warning"] = state["opening_conflict"]
+        if _plan_number(signal.get("distance")) is None:
+            state["opening_conflict"] = "Esperando distancia al objetivo"
             return
-        state["entry_signal_ready"] = True
+        state.update(entry_signal_ready=True, opening_conflict=None)
         return
     if candidate not in ("UP", "DOWN"):
         clear_pending()
