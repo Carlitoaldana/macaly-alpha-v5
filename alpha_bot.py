@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc33_round_local_v1"
+SIGNAL_ENGINE_REVISION = "btc_signal_v463_round_confirmation"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -231,9 +231,8 @@ def _indicator_frame(df):
     x["ema9"] = close.ewm(span=9, adjust=False).mean()
     x["ema21"] = close.ewm(span=21, adjust=False).mean()
     delta = close.diff(); gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
-    # Inicialización con los cambios disponibles de esta ronda, sin rellenar con la anterior.
-    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
-    al = loss.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
+    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    al = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
     rs = ag / al.replace(0, np.nan)
     rsi = 100 - 100 / (1 + rs)
     rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
@@ -242,7 +241,7 @@ def _indicator_frame(df):
     e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
     x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
     prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
-    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=1).mean()
+    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
     up=high.diff(); dn=-low.diff(); plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
     atr=x["atr"].replace(0,np.nan); pdi=100*plus.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*minus.ewm(alpha=1/14,adjust=False).mean()/atr
     dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
@@ -664,18 +663,8 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     return candidate
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """Aislar la dirección, las muestras y la confirmación por contrato y apertura."""
-    market = market or {}
-    ticker = market.get("ticker") or state.get("ticker")
-    window = [ticker, str(market.get("open_time")), str(market.get("close_time"))]
-    if state.get("signal_window") != window:
-        position = state.get("position_open", False)
-        state.clear()
-        state.update(new_round_state(ticker, seconds_left))
-        state.update(signal_window=window, engine_revision=SIGNAL_ENGINE_REVISION,
-                     position_open=position)
+    """Keep the first signal for history and confirm reversals before entry."""
     state["entry_signal_ready"] = False
-    state.update(target_status=None, target_note=None, retention_warning=None)
     signal = signal or {}
     def clear_pending():
         state.update(pending_direction=None, pending_count=0, pending_since=None,
@@ -691,13 +680,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    opening = signal.get("round_opening") is True
-    if opening:
-        # El primer precio solo orienta. La segunda lectura debe avanzar en el
-        # mismo sentido respecto del objetivo, con el intervalo original.
-        distance = _plan_number(signal.get("distance"))
-        candidate = ("UP" if distance > 0 else "DOWN" if distance < 0 else None) if distance is not None else None
-    elif not _direction_consistent(candidate, signal, state.get("active_direction")):
+    if not _direction_consistent(candidate, signal, state.get("active_direction")):
         candidate = None
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
     source = signal.get("price_source")
@@ -717,9 +700,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando lecturas actuales de esta ronda"
         return
-    if state.get("sample_source") != source:
-        clear_pending()
-        state.update(fresh_samples=[], sample_source=source)
     last_by_source = state.setdefault("last_tick_by_source", {})
     last = last_by_source.get(source)
     if last and (observed < last[0] or (observed == last[0] and price != last[1])):
@@ -730,53 +710,18 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     samples = [x for x in state.get("fresh_samples", [])
                if x.get("source") == source and 0 <= observed-x["at"] <= SIGNAL_CONFIRM_MAX_GAP
                and x["at"] >= opened.timestamp()]
-    # Si la primera lectura coincidió exactamente con el objetivo, puede
-    # servir de punto de partida, nunca de voto UP o DOWN por sí misma.
-    if (opening and candidate and samples and not state.get("pending_direction")
-            and not state.get("active_direction")
-            and abs(samples[0]["price"] - (price-distance)) < 1e-8):
-        start=samples[0]
-        state.update(pending_direction=candidate, pending_count=1, pending_since=start["at"],
-                     pending_last_at=start["at"], pending_price_source=source,
-                     last_confirmation_observed=start["at"], pending_start_price=start["price"])
     if not samples or observed > samples[-1]["at"]:
         samples.append({"at":observed,"price":price,"source":source})
     state["fresh_samples"] = samples[-12:]
     _review_active_retention(state, signal, seconds_left, now)
     active = state.get("active_direction")
-    def assess_target():
-        # Evaluar una dirección ya confirmada. Nunca autoriza una orden ni
-        # cambia la primera señal. El margen es descriptivo, no una probabilidad.
-        target = _plan_number(get_target_from_market(market))
-        if active not in ("UP","DOWN") or target is None:
-            return
-        edge = (price-target) * (1 if active=="UP" else -1)
-        atr = _plan_number(signal.get("atr"))
-        label = "EN REVISIÓN"
-        if edge > 0:
-            label = "A FAVOR"
-            if atr and atr > 0 and edge < atr * math.sqrt(seconds_left/60.0):
-                label = "MARGEN CORTO"
-        where = "por encima" if price>target else "por debajo"
-        gap = f"${abs(price-target):,.2f} {where} del objetivo" if price!=target else "en el objetivo"
-        note = f"{active} · BTC {gap} · {int(seconds_left)} s restantes"
-        if source != "KALSHI LIVE":
-            note += " · Referencia Coinbase"
-        if not state.get("position_open"):
-            note += " · Sin confirmación de entrada"
-        state.update(target_status=label, target_note=note, retention_warning=note)
-        if not state.get("position_open"):
-            state["opening_conflict"] = note
-
     if state.get("position_open"):
-        if candidate in (None, active):
-            assess_target()
         clear_pending()
         return
     if active in ("UP", "DOWN") and candidate is None:
         clear_pending()
-        state["opening_conflict"] = "Esperando confirmación de entrada"
-        assess_target()
+        state["opening_conflict"] = f"Señal {active} sin respaldo actual"
+        state["retention_warning"] = state["opening_conflict"]
         return
     if active in ("UP", "DOWN") and candidate == active:
         clear_pending()
@@ -788,7 +733,6 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         if prior is None or sign*(price-prior["price"]) < -max(0.01, 0.10*atr):
             state["opening_conflict"] = "Esperando respaldo actual de " + active
             state["retention_warning"] = state["opening_conflict"]
-            assess_target()
             return
         state["entry_signal_ready"] = True
         return
@@ -832,35 +776,13 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     clear_pending()
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
-    """Ningún dato direccional anterior a la apertura llega al motor."""
-    market = market or {}
-    end = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
-    start = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
-    if pd.isna(start) and not pd.isna(end):
-        start = end - pd.Timedelta(minutes=15)
-    obs = _plan_number(getattr(_PRICE_OBSERVATIONS,"values",{}).get(source))
-    price, target = _plan_number(live_price), _plan_number(target)
-    valid = (price is not None and price>0 and target is not None and target>0
-             and obs is not None and not pd.isna(start) and not pd.isna(end)
-             and start.timestamp() <= obs < end.timestamp())
-    sig = dict(price=price, candidate=None, quality="Esperando datos de la ronda",
-               rsi=None, ema=None, distance=None)
-    if valid:
-        local = df.loc[(df["time"] >= start) & (df["time"] <= pd.Timestamp(obs,unit="s",tz="UTC"))
-                       & (df["time"] < end)].copy().reset_index(drop=True)
-        # El momentum de 3 minutos requiere cuatro cierres. Mientras se forma,
-        # usar objetivo y desplazamiento real de la misma fuente en la ronda.
-        if len(local) < 4:
-            distance = price-target
-            side = "UP" if distance>0 else "DOWN" if distance<0 else None
-            sig.update(round_opening=True, candidate=side, distance=distance,
-                       quality="Movimiento de la ronda", atr=None)
-        else:
-            ut = _round_ut_direction(local, ut_live_price, market)
-            sig = _signal_engine_without_trace(local,target,seconds_left,price,
-                                                whale=None,ut_direction=ut)
-    sig.update(price_source=source, data_valid=valid, engine_revision=SIGNAL_ENGINE_REVISION,
-               price_observed_at=obs)
+    """Señal oficial de ejecución: cerebro BTC Signal v4.6.1 (rutas técnicas y UT Bot)."""
+    ut_direction = _round_ut_direction(df, ut_live_price, market)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=None,
+                                       ut_direction=ut_direction)
+    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
+    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
+                                if live_price is not None else None)
     return sig
 
 
@@ -1503,7 +1425,7 @@ class Bot:
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             if not isinstance(self,ConnectedBot):
-                message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') and state.get('entry_signal_ready') else message
+                message=('Señal '+active+' confirmada.') if active in ('UP','DOWN') else message
             self.snapshot={'status':'ACTIVO' if self.running else 'PAUSADO','message':message,
                            'mode':'REAL','signal':active,'candidate':sig.get('candidate'),
                            'first_signal':state.get('first_direction'),'market':market,'seconds_left':remaining,
@@ -1511,7 +1433,6 @@ class Bot:
                            'rsi':sig['rsi'],'ema':sig['ema'],'metrics':clean_json(sig),'updated':stamp(),
                            'book':book,'target':engine.get_target_from_market(market),
                            'price_chart':round_price_chart(market,sig,self.snapshot.get('price_chart')),
-                           'target_status':state.get('target_status'), 'target_note':state.get('target_note'),
                            'signal_ready':bool(state.get('entry_signal_ready')), 'retention':state.get('retention_warning')}
 
     def loop(self):
@@ -1521,7 +1442,7 @@ class Bot:
             except Exception as e:
                 with self.lock:
                     message = str(e) if isinstance(e, KalshiAPIError) else f'{type(e).__name__}: {e}'
-                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,target_status=None,target_note=None,retention=None,signal_ready=False,book=None)
+                    self.snapshot.update(status='SIN DATOS',message=message,signal=None,book=None)
             try:
                 self._resolve_signal_results()
             except Exception:
@@ -2732,7 +2653,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <strong class="green" id="executionModeLabel">● REAL</strong>
 </div>
 </header>
-<div class="feed-notice hidden"><span id="liveMessage"></span></div>
+<div class="feed-notice"><span id="liveMessage">Conectando el motor con Kalshi y Coinbase…</span></div>
 <div class="section-title">
 <b id="pageNum">01</b>
 <span id="pageTitle">Resumen</span>
@@ -3396,14 +3317,11 @@ function updateRadarPosition(snapshot,net,netAtTarget){
 let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
-setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),active&&s.signal_ready?'CONFIRMADA':(active&&s.target_status||'EN REVISIÓN'));setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
+setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-const hideSignalBanner=s.status!=='SIN DATOS' && (!linked || (s.target_note && s.message===s.target_note));
-const noticeText=pauseDetails+positionDetails+(hideSignalBanner?'':(s.message||''));
-$('#liveMessage').parentElement.classList.toggle('hidden',!noticeText.trim());
-setText($('#liveMessage'),noticeText);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
-setText($('#radarNotice'),((s.retention!==s.target_note && s.retention)||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),(s.settings.max_entry_cents===99?(s.settings.min_entry_cents?'≥'+s.settings.min_entry_cents+' ¢':'Sin límites'):(s.settings.min_entry_cents?s.settings.min_entry_cents+'–':'≤')+s.settings.max_entry_cents+' ¢'));setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
+setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),(s.settings.max_entry_cents===99?(s.settings.min_entry_cents?'≥'+s.settings.min_entry_cents+' ¢':'Sin límites'):(s.settings.min_entry_cents?s.settings.min_entry_cents+'–':'≤')+s.settings.max_entry_cents+' ¢'));setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
   net+=(value-p.entry*p.quantity)/100-fees;
@@ -3447,30 +3365,8 @@ function tick(){
   const remaining=sec===null?'—':String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
   setText($('#roundClock'),remaining+' / 15:00');
   setText($('#chartRoundClock'),remaining);
-  // Borrar la señal vencida aunque el servidor siga esperando la ronda nueva.
-  if(Number.isFinite(endAt) && now>=endAt){
-    showRadarSignal(null);
-    setText($('#signalValidity'),'EN REVISIÓN');
-    setText($('#activeSignal'),'ESPERANDO');
-    setText($('#signalTitle'),'ESPERANDO DATOS');
-    setText($('#signalDirection'),'—');
-    setText($('#signalDetail'),'Esperando la nueva ronda');
-    setText($('#radarNotice'),'Esperando la nueva ronda');
-    if(current?.target_note && current.message===current.target_note) setText($('#liveMessage'),'Esperando la nueva ronda');
-    setText($('#signalFirst'),'—');
-    setText($('#firstSignal'),'—');
-    if(/Señal (UP|DOWN) confirmada/.test(current?.message||'')) setText($('#liveMessage'),'Esperando la nueva ronda');
-  }
   if(current?.updated&&now-Date.parse(current.updated)>15000){
     setText($('#marketLabel'),' · DATOS ATRASADOS');
-    setText($('#radarNotice'),'Esperando datos vigentes');
-    setText($('#signalValidity'),'EN REVISIÓN');
-    if(current?.target_note){
-      setText($('#signalTitle'),'ESPERANDO DATOS');
-      setText($('#signalDirection'),'—');
-      setText($('#signalDetail'),'Esperando datos vigentes');
-      if(current.message===current.target_note) setText($('#liveMessage'),'Esperando datos vigentes');
-    }
     setText($('#activeSignal'),'ESPERANDO');
     $('#radar').classList.add('paused');
     showRadarSignal(null);
@@ -3672,14 +3568,14 @@ class Controller:
         result['mode']='REAL'
         if not isinstance(self.bot,ConnectedBot):
             result.update(running=False,execution_mode=None)
+            if result.get('status') != 'SIN DATOS':
+                result['message']='Modo señales · '+str(result.get('message') or '')+' · conecta una cuenta solo para operar en real.'
             result['totals']={k:0 for k in result['totals']}
             result['has_trades']=False
         # Strategy inputs remain server-side, never sent to the terminal.
         for key in ('rsi', 'ema', 'metrics', 'candidate'):
             result.pop(key, None)
         result['quality'] = ('SEÑAL CONFIRMADA' if result.get('signal_ready') else 'SEÑAL EN REVISIÓN') if result.get('signal') in ('UP', 'DOWN') else 'ANALIZANDO MERCADO'
-        if result.get('target_note'):
-            result['quality'] = result['target_note']
         for event in result.get('events', []):
             if isinstance(event.get('message'), str):
                 event['message'] = event['message'].replace('Esperando señal vigente y UT a favor.', 'Esperando señal vigente.').replace('UT + IMPULSO RÁPIDO', 'SEÑAL CONFIRMADA').replace('esperando UT a favor o datos válidos', 'esperando condiciones de entrada')
