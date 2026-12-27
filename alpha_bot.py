@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_188_structure_flow_v1"
+SIGNAL_ENGINE_REVISION = "btc_round_isolated_v2"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -231,8 +231,8 @@ def _indicator_frame(df):
     x["ema9"] = close.ewm(span=9, adjust=False).mean()
     x["ema21"] = close.ewm(span=21, adjust=False).mean()
     delta = close.diff(); gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
-    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    al = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
+    al = loss.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
     rs = ag / al.replace(0, np.nan)
     rsi = 100 - 100 / (1 + rs)
     rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
@@ -241,13 +241,13 @@ def _indicator_frame(df):
     e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
     x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
     prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
-    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=1).mean()
     up=high.diff(); dn=-low.diff(); plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
     atr=x["atr"].replace(0,np.nan); pdi=100*plus.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*minus.ewm(alpha=1/14,adjust=False).mean()/atr
     dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
     x["plus_di"]=pdi; x["minus_di"]=mdi; x["adx"]=dx.ewm(alpha=1/14,adjust=False).mean()
     typical=(high+low+close)/3; vol=x["volume"].fillna(0); x["vwap"]=(typical*vol).rolling(60,min_periods=1).sum()/vol.rolling(60,min_periods=1).sum().replace(0,np.nan)
-    x["vol_ratio"]=vol/vol.rolling(20).mean().replace(0,np.nan)
+    x["vol_ratio"]=vol/vol.rolling(20,min_periods=1).mean().replace(0,np.nan)
     return x
 
 def _resample_indicators(df, minutes):
@@ -257,7 +257,9 @@ def _resample_indicators(df, minutes):
 
 def add_indicators(df):
     x=_indicator_frame(df)
-    x["mom3"]=x["close"].pct_change(3)*100; x["mom5"]=x["close"].pct_change(5)*100; x["mom15"]=x["close"].pct_change(15)*100
+    for n in (3,5,15):
+        base=x["close"].shift(n).fillna(float(x.iloc[0]["open"]))
+        x[f"mom{n}"]=(x["close"]/base-1)*100
     return x
 
 def get_target_from_market(market):
@@ -835,7 +837,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
-        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
+        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR" if l1["ema9"]<l1["ema21"] else "NEUTRAL",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
@@ -866,6 +868,8 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
     # Mandatory boundary gate on the OFFICIAL entry candidate, independent
     # of route scoring or EMA momentum. Presignal is untouched.
     opening_levels = _opening_level_gate(df, price, atr, rvol, target)
+    if len(df)<21:
+        opening_levels = {"blocked":[], "reason":"ROUND_LOCAL_LEVELS", "first_signal_blocked":{}, "support":float(df["low"].min()), "resistance":float(df["high"].max())}
     structure["opening_level_gate"] = opening_levels
     for blocked_side in opening_levels["blocked"]:
         eligible[blocked_side] = []
@@ -886,7 +890,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR" if l1["ema9"]<l1["ema21"] else "NEUTRAL","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -1091,8 +1095,29 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
     """Señal oficial de ejecución: cerebro BTC Signal 188 (estructura, niveles y flujo)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=_recent_flow())
+    market = market or {}
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    if pd.isna(opened) and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
+    now = pd.Timestamp.now(tz="UTC")
+    if pd.isna(opened) or pd.isna(closed) or not opened <= now < closed:
+        raise ValueError("Sin ventana válida de la ronda")
+    local = df.loc[(df["time"] >= opened) & (df["time"] <= now.floor("min"))].copy().sort_values("time")
+    if local.empty:
+        raise ValueError("Esperando primera vela de esta ronda")
+    # No introducir una cotización de Kalshi en velas de otro proveedor.
+    if source == "COINBASE" and live_price is not None and local.iloc[-1]["time"] == now.floor("min"):
+        idx=local.index[-1]
+        local.loc[idx,"close"]=live_price
+        local.loc[idx,"high"]=max(local.loc[idx,"high"],live_price)
+        local.loc[idx,"low"]=min(local.loc[idx,"low"],live_price)
+    ut_direction = _round_ut_direction(local, ut_live_price, market)
+    # El flujo de 30 segundos no puede atravesar la apertura.
+    whale = _recent_flow() if (now-opened).total_seconds() >= 40 else None
+    sig = _signal_engine_without_trace(local, target, seconds_left, live_price, whale=whale)
+    sig["round_candles"] = len(local)
+    sig["round_open_time"] = opened.isoformat()
     sig.update(ut_direction=ut_direction, ut_replaced=None)
     sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
     sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
