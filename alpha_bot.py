@@ -1134,15 +1134,13 @@ def entry_problem(asks, budget, settings, side):
     return None
 
 def bounded_buy(asks,budget,maximum):
-    available=Decimal('0'); best_qty=best_limit=0
-    for price,size in sorted(asks):
-        if not 0<price<=maximum or size<=0: continue
-        cap=Decimal(str(price)).quantize(Decimal('0.01'),rounding='ROUND_CEILING')
-        if cap>Decimal(str(maximum)): continue
-        available+=Decimal(str(size))
-        qty=affordable_quantity(budget,cap,available)
-        if qty>best_qty: best_qty,best_limit=qty,float(cap)
-    return best_qty,best_limit
+    # IOC marketable limit: allow price movement up to the configured cap.
+    cap=Decimal(str(maximum)).quantize(Decimal('0.01'),rounding='ROUND_FLOOR')
+    if not 0<cap<100: return 0,0
+    available=sum((Decimal(str(size)) for price,size in asks
+                   if 0<Decimal(str(price))<=cap and size>0),Decimal('0'))
+    qty=affordable_quantity(budget,cap,available)
+    return qty,float(cap) if qty else 0
 
 def size_for_budget(levels, dollars, fee_cents, limit):
     """Calcula contratos disponibles dentro del límite y presupuesto.
@@ -1488,7 +1486,7 @@ class Bot:
                     # Un fallo al comprar no debe congelar los datos del mercado.
                     message=str(exc) if isinstance(exc, KalshiAPIError) else f'{type(exc).__name__}: {exc}'
                     if not isinstance(exc, KalshiAPIError) or exc.code != 429:
-                        self._enter_block_until=time.monotonic()+20
+                        self._enter_block_until=time.monotonic()+2
                         self._enter_block_msg=message
                         self.event('ERROR DE ENTRADA',message[:400])
             if not self.positions() and self.close_requested:
@@ -1655,7 +1653,10 @@ class KalshiAccount:
             return self._balance_value
     def order(self,intent):
         if intent['order_id']:
-            return self.request('GET','/portfolio/orders/'+quote(intent['order_id'],safe=''))['order']
+            try:
+                return self.request('GET','/portfolio/orders/'+quote(intent['order_id'],safe=''))['order']
+            except KalshiAPIError as exc:
+                if exc.code != 404: raise
         for order in self.pages('/portfolio/orders','orders',{'ticker':intent['ticker']}):
             if order.get('client_order_id')==intent['client_id']:return order
         return None
