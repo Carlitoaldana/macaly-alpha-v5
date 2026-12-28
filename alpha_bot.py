@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_188_structure_flow_v1"
+SIGNAL_ENGINE_REVISION = "btc_round_only_v44"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -91,20 +91,30 @@ def new_round_state(ticker, seconds_left):
         "last_confirmation_observed": None,
     }
 
-def _validate_btc_candle_frame(frame, requested_at, source):
-    """Common contract for a single BTC/USD venue; no filling/interpolation."""
+def _market_round_times(market):
+    market = market or {}
+    closed = pd.to_datetime(market.get("close_time"), utc=True, errors="coerce")
+    opened = pd.to_datetime(market.get("open_time"), utc=True, errors="coerce")
+    if pd.isna(opened) and not pd.isna(closed):
+        opened = closed - pd.Timedelta(minutes=15)
+    if pd.isna(opened) or pd.isna(closed) or opened >= closed:
+        raise ValueError("Ronda sin horario verificable.")
+    return opened, closed
+
+
+def _validate_btc_candle_frame(frame, requested_at, source, opened):
     columns = ["time", "low", "high", "open", "close", "volume"]
     frame = frame[columns].copy()
-    frame["time"] = pd.to_numeric(frame["time"], errors="coerce")
-    frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True, errors="coerce")
+    frame["time"] = pd.to_datetime(pd.to_numeric(frame["time"], errors="coerce"),
+                                   unit="s", utc=True, errors="coerce")
     if frame["time"].isna().any():
         raise ValueError(source + ": fechas inválidas.")
-    start = requested_at.replace(second=0, microsecond=0) - pd.Timedelta(minutes=299)
-    frame = frame[(frame["time"] >= pd.Timestamp(start)) &
-                  (frame["time"] <= pd.Timestamp(requested_at))]
+    start = pd.Timestamp(opened)
+    requested = pd.Timestamp(requested_at)
+    frame = frame[(frame["time"] >= start) & (frame["time"] <= requested)]
     frame = frame.drop_duplicates("time", keep="last").sort_values("time").reset_index(drop=True)
-    if len(frame) < 30:
-        raise ValueError(source + ": menos de 30 velas actuales.")
+    if frame.empty:
+        raise ValueError(source + ": todavía no hay velas de esta ronda.")
     for column in columns[1:]:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     values = frame[columns[1:]].to_numpy(dtype=float)
@@ -115,28 +125,27 @@ def _validate_btc_candle_frame(frame, requested_at, source):
         raise ValueError(source + ": máximos/mínimos inconsistentes.")
     if (frame["time"] != frame["time"].dt.floor("min")).any():
         raise ValueError(source + ": intervalos distintos de 1 minuto.")
-    gaps = frame["time"].diff().dropna() != pd.Timedelta(minutes=1)
-    if gaps.any():
-        missing = frame.loc[gaps[gaps].index[0], "time"] - pd.Timedelta(minutes=1)
-        raise ValueError(source + ": historial incompleto cerca de " + missing.strftime("%H:%M UTC") + ".")
-    received_at = datetime.now(timezone.utc)
+    if (frame["time"].diff().dropna() != pd.Timedelta(minutes=1)).any():
+        raise ValueError(source + ": historial de esta ronda incompleto.")
+    # La primera vela puede entrar inmediatamente; no exige 30 velas previas.
+    # La última ha de ser la del minuto que se está formando, no la anterior.
     latest = frame.iloc[-1]["time"]
-    age = (received_at - latest.to_pydatetime()).total_seconds()
-    if not -5 <= age <= 120:
-        raise ValueError(source + f": última vela atrasada ({age:.0f} s).")
+    if latest != requested.floor("min"):
+        raise ValueError(source + ": todavía no llegó la vela del minuto vigente.")
+    received_at = datetime.now(timezone.utc)
     frame.attrs.update(received_at=received_at.isoformat(), latest_candle_at=latest.isoformat(),
-                       candle_age_seconds=age, candle_source=source, candle_pair="BTC/USD")
+                       candle_source=source, candle_pair="BTC/USD", round_opened=start.isoformat())
     return frame
 
-def _fetch_btc_candle_source(source, requested_at):
-    """Normalize real public 1m candles, retaining their original OHLCV."""
-    start = requested_at.replace(second=0, microsecond=0) - pd.Timedelta(minutes=299)
+
+def _fetch_btc_candle_source(source, requested_at, opened):
+    start = pd.Timestamp(opened).to_pydatetime()
     headers = {"User-Agent": "MacalyAlphaBot/4.6.1", "Cache-Control": "no-cache"}
     if source == "COINBASE":
         response = requests.get(
             "https://api.exchange.coinbase.com/products/BTC-USD/candles",
             params={"granularity": 60, "start": start.isoformat(), "end": requested_at.isoformat()},
-            headers=headers, timeout=8)
+            headers=headers, timeout=3)
         response.raise_for_status()
         rows = response.json()
         if (not isinstance(rows, list) or not rows or
@@ -146,13 +155,12 @@ def _fetch_btc_candle_source(source, requested_at):
     elif source == "KRAKEN":
         response = requests.get("https://api.kraken.com/0/public/OHLC",
             params={"pair": "XBTUSD", "interval": 1, "since": int(start.timestamp())},
-            headers=headers, timeout=8)
+            headers=headers, timeout=3)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict) or data.get("error"):
             raise ValueError("KRAKEN: consulta de velas no disponible.")
         result = data.get("result")
-        # Bind the response to the requested dollar market, never another pair.
         rows = result.get("XXBTZUSD") if isinstance(result, dict) else None
         if rows is None and isinstance(result, dict):
             rows = result.get("XBTUSD")
@@ -162,24 +170,35 @@ def _fetch_btc_candle_source(source, requested_at):
         frame = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "vwap", "volume", "count"])
     else:
         raise ValueError("Fuente de velas desconocida.")
-    return _validate_btc_candle_frame(frame, requested_at, source)
+    return _validate_btc_candle_frame(frame, requested_at, source, opened)
 
-def _fetch_current_btc_candles():
-    """Use one complete venue history, not bars stitched across exchanges.
 
-    Coinbase stays primary. If its response is missing minute buckets, the
-    entire analysis window comes from Kraken BTC/USD and is validated under
-    the same contract. Both failures keep the existing no-signal behavior.
-    """
-    failures = []
-    for source in ("COINBASE", "KRAKEN"):
-        try:
-            frame = _fetch_btc_candle_source(source, datetime.now(timezone.utc))
-            frame.attrs["candle_fallback"] = bool(failures)
-            return frame
-        except Exception as error:
-            failures.append(source + ": " + str(error))
-    raise ValueError("No hay historial BTC/USD completo y actual. " + " | ".join(failures))
+_candle_lock = threading.Lock()
+_candle_cache = (None, 0.0, None)
+
+
+def _fetch_current_btc_candles(market):
+    """One public candle snapshot per round/minute, shared between customers."""
+    global _candle_cache
+    opened, closed = _market_round_times(market)
+    now = pd.Timestamp.now(tz="UTC")
+    if not opened <= now < closed:
+        raise ValueError("Ronda vencida durante la lectura.")
+    key = (opened, now.floor("min"))
+    with _candle_lock:
+        cached_key, cached_at, cached = _candle_cache
+        if cached_key == key and cached is not None and time.monotonic()-cached_at < 2:
+            return cached.copy()
+        failures = []
+        for source in ("COINBASE", "KRAKEN"):
+            try:
+                frame = _fetch_btc_candle_source(source, datetime.now(timezone.utc), opened)
+                frame.attrs["candle_fallback"] = bool(failures)
+                _candle_cache = ((opened, frame.iloc[-1]["time"]), time.monotonic(), frame)
+                return frame.copy()
+            except Exception as error:
+                failures.append(source + ": " + str(error))
+        raise ValueError("Sin velas vigentes de la ronda. " + " | ".join(failures))
 
 def get_event_ticker_from_market(market):
     if not market:
@@ -228,26 +247,33 @@ def extract_kalshi_btc_price(data):
 def _indicator_frame(df):
     x = df.copy().sort_values("time").reset_index(drop=True)
     close, high, low = x["close"], x["high"], x["low"]
-    x["ema9"] = close.ewm(span=9, adjust=False).mean()
-    x["ema21"] = close.ewm(span=21, adjust=False).mean()
-    delta = close.diff(); gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
-    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    al = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    def seeded_ema(series, span, initial):
+        seeded = pd.concat([pd.Series([initial]), series.reset_index(drop=True)], ignore_index=True)
+        return seeded.ewm(span=span, adjust=False).mean().iloc[1:].reset_index(drop=True)
+    opening = float(x["open"].iloc[0])
+    x["ema9"] = seeded_ema(close, 9, opening)
+    x["ema21"] = seeded_ema(close, 21, opening)
+    delta = close.diff()
+    delta.iloc[0] = close.iloc[0] - opening
+    gain = delta.clip(lower=0); loss = -delta.clip(upper=0)
+    ag = gain.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
+    al = loss.ewm(alpha=1/14, adjust=False, min_periods=1).mean()
     rs = ag / al.replace(0, np.nan)
     rsi = 100 - 100 / (1 + rs)
     rsi = rsi.mask((al == 0) & (ag > 0), 100.0)
     rsi = rsi.mask((ag == 0) & (al > 0), 0.0)
     x["rsi"] = rsi.fillna(50.0)
-    e12=close.ewm(span=12,adjust=False).mean(); e26=close.ewm(span=26,adjust=False).mean()
-    x["macd"]=e12-e26; x["macd_signal"]=x["macd"].ewm(span=9,adjust=False).mean(); x["macd_hist"]=x["macd"]-x["macd_signal"]
+    e12=seeded_ema(close,12,opening); e26=seeded_ema(close,26,opening)
+    x["macd"]=e12-e26; x["macd_signal"]=seeded_ema(x["macd"],9,0.0); x["macd_hist"]=x["macd"]-x["macd_signal"]
     prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
-    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-    up=high.diff(); dn=-low.diff(); plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
+    x["atr"]=tr.ewm(alpha=1/14,adjust=False,min_periods=1).mean()
+    up=high.diff(); dn=-low.diff(); up.iloc[0]=high.iloc[0]-opening; dn.iloc[0]=opening-low.iloc[0]
+    plus=up.where((up>dn)&(up>0),0.0); minus=dn.where((dn>up)&(dn>0),0.0)
     atr=x["atr"].replace(0,np.nan); pdi=100*plus.ewm(alpha=1/14,adjust=False).mean()/atr; mdi=100*minus.ewm(alpha=1/14,adjust=False).mean()/atr
     dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
     x["plus_di"]=pdi; x["minus_di"]=mdi; x["adx"]=dx.ewm(alpha=1/14,adjust=False).mean()
     typical=(high+low+close)/3; vol=x["volume"].fillna(0); x["vwap"]=(typical*vol).rolling(60,min_periods=1).sum()/vol.rolling(60,min_periods=1).sum().replace(0,np.nan)
-    x["vol_ratio"]=vol/vol.rolling(20).mean().replace(0,np.nan)
+    x["vol_ratio"]=vol/vol.rolling(20,min_periods=1).mean().replace(0,np.nan)
     return x
 
 def _resample_indicators(df, minutes):
@@ -257,7 +283,9 @@ def _resample_indicators(df, minutes):
 
 def add_indicators(df):
     x=_indicator_frame(df)
-    x["mom3"]=x["close"].pct_change(3)*100; x["mom5"]=x["close"].pct_change(5)*100; x["mom15"]=x["close"].pct_change(15)*100
+    for n in (3, 5, 15):
+        reference = x["close"].shift(n).fillna(float(x["open"].iloc[0]))
+        x[f"mom{n}"] = (x["close"]/reference - 1)*100
     return x
 
 def get_target_from_market(market):
@@ -329,7 +357,7 @@ def get_no_ask(market):
 
 # =========================================================
 # CEREBRO DE SEÑALES — portado de BTC Signal v4.6.1 (app_137)
-# Rutas de entrada, UT Bot, consistencia de direcciones y confirmación/retención.
+# Rutas de entrada, UT Bot, consistencia de direcciones y confirmación/retención dentro de la ronda.
 # =========================================================
 def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
     """Directional persistence / exhaustion in comparable ATR units.
@@ -341,14 +369,15 @@ def _internal_impulse_context(one, price, atr, mom3, mom15, rvol):
     if not np.isfinite(price) or price <= 0 or not np.isfinite(atr) or atr <= 0:
         return {"up": 0.0, "down": 0.0, "exhaust_up": False,
                 "exhaust_down": False, "reliable": False}
-    close = one["close"].astype(float).tail(9).to_numpy()
-    if len(close) < 7 or not np.all(np.isfinite(close)):
+    recent_frame = one.tail(9)
+    close = np.r_[float(recent_frame["open"].iloc[0]), recent_frame["close"].astype(float).to_numpy()]
+    if len(close) < 2 or not np.all(np.isfinite(close)):
         return {"up": 0.0, "down": 0.0, "exhaust_up": False,
                 "exhaust_down": False, "reliable": False}
     changes = np.diff(close)
     # Directional efficiency: net movement divided by total absolute movement.
     travel = float(np.sum(np.abs(changes[-5:])))
-    efficiency = abs(float(close[-1] - close[-6])) / max(travel, 1e-8)
+    efficiency = abs(float(close[-1] - close[max(0,len(close)-6)])) / max(travel, 1e-8)
     recent = float(np.sum(changes[-2:])) / atr
     previous = float(np.sum(changes[-5:-2])) / atr
     m3 = float(np.clip(price * mom3 / 100.0 / atr, -3, 3))
@@ -511,7 +540,7 @@ def _round_ut_direction(df, live_price, market):
         return marker["direction"]
     return None
 
-def get_coinbase_whale_flow(flow_state=None):
+def get_coinbase_whale_flow(flow_state=None, opened=None):
     """Lee presión agresiva de Coinbase en ventanas 10s/30s/60s y conserva alertas breves."""
     response = requests.get(
         "https://api.exchange.coinbase.com/products/BTC-USD/trades",
@@ -525,6 +554,7 @@ def get_coinbase_whale_flow(flow_state=None):
         raise ValueError("Coinbase no devolvió operaciones recientes.")
 
     now = pd.Timestamp.now(tz="UTC").timestamp()
+    round_start = pd.Timestamp(opened).timestamp() if opened is not None else float("-inf")
     flow_state = {} if flow_state is None else flow_state
     tape = flow_state.setdefault("whale_flow_tape", [])
     seen = flow_state.setdefault("whale_seen_ids", {})
@@ -544,7 +574,7 @@ def get_coinbase_whale_flow(flow_state=None):
                 continue
             t = ts.timestamp()
             if (not np.isfinite(price) or not np.isfinite(size) or not np.isfinite(notional)
-                    or price <= 0 or size <= 0 or not 0 <= now - t <= 75):
+                    or price <= 0 or size <= 0 or t < round_start or not 0 <= now - t <= 75):
                 continue
             if notional > 0 and aggressor:
                 tape.append({"id": trade_id, "t": t, "notional": notional, "size": size, "side": aggressor})
@@ -552,7 +582,7 @@ def get_coinbase_whale_flow(flow_state=None):
         except Exception:
             continue
 
-    tape[:] = [x for x in tape if 0 <= now - x["t"] <= 75]
+    tape[:] = [x for x in tape if x["t"] >= round_start and 0 <= now - x["t"] <= 75]
     for k in [k for k, t in seen.items() if now - t > 90]:
         seen.pop(k, None)
 
@@ -618,193 +648,27 @@ def get_coinbase_whale_flow(flow_state=None):
 
 _flow_lock = threading.Lock()
 _flow_state = {}
-_flow_cache = (float("-inf"), None)
+_flow_cache = (None, float("-inf"), None)
 
-def _recent_flow():
+def _recent_flow(opened):
     """Share only public BTC trade data across customers."""
-    global _flow_cache
+    global _flow_cache, _flow_state
     if _flow_lock.acquire(blocking=False):
         try:
-            if time.monotonic()-_flow_cache[0] >= 2:
+            if _flow_cache[0] != opened or time.monotonic()-_flow_cache[1] >= 2:
+                if _flow_cache[0] != opened:
+                    _flow_state = {}
                 try:
-                    value = get_coinbase_whale_flow(_flow_state)
+                    value = get_coinbase_whale_flow(_flow_state, opened)
                 except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
                     value = None
-                _flow_cache = (time.monotonic(), value)
+                _flow_cache = (opened, time.monotonic(), value)
         finally:
             _flow_lock.release()
-    at, value = _flow_cache
-    return value if time.monotonic()-at < 3 else None
+    round_open, at, value = _flow_cache
+    return value if round_open == opened and time.monotonic()-at < 3 else None
 
-def _structure_context(df, price, atr, rvol):
-    """Same previous-20-candle levels used by the chart; no look-ahead.
 
-    Distinguish confirmed breaks from rejection, rather than treating every
-    touch of a level as a reversal. ATR scales the comparison to volatility.
-    """
-    candles = df.tail(22)
-    if len(candles) < 21:
-        return {"available": False, "support": None, "resistance": None,
-                "up_blocked": False, "down_blocked": False, "event": "INSUFFICIENT_DATA"}
-    prior = candles.iloc[-21:-1]
-    last = candles.iloc[-1]
-    support = float(prior["low"].min())
-    resistance = float(prior["high"].max())
-    op, hi, lo, close = (float(last[k]) for k in ("open", "high", "low", "close"))
-    span = max(hi-lo, 1e-9)
-    body = abs(close-op)
-    upper_wick = hi-max(op, close)
-    lower_wick = min(op, close)-lo
-    # Rejection requires a level test and a meaningful counter-direction candle.
-    rejection_up = (hi >= resistance and close < resistance and close < op
-                    and upper_wick >= body * 0.7 and upper_wick/span >= .25)
-    rejection_down = (lo <= support and close > support and close > op
-                      and lower_wick >= body * 0.7 and lower_wick/span >= .25)
-    # Confirmed continuation requires closing beyond the level with a body
-    # in the breakout direction and volume or a meaningful ATR-sized body.
-    break_up = (close > resistance and close > op and
-                (rvol >= 1.15 or body >= atr*.45))
-    break_down = (close < support and close < op and
-                  (rvol >= 1.15 or body >= atr*.45))
-    # Near a boundary without breakout confirmation, do not chase into it
-    # when the last candle is already turning against the proposed entry.
-    near_resistance = 0 <= resistance-price <= atr*.45
-    near_support = 0 <= price-support <= atr*.45
-    up_blocked = bool(rejection_up or (near_resistance and close < op and not break_up))
-    down_blocked = bool(rejection_down or (near_support and close > op and not break_down))
-    event = ("RESISTANCE_REJECTION" if rejection_up else
-             "SUPPORT_REJECTION" if rejection_down else
-             "BREAKOUT_UP" if break_up else "BREAKOUT_DOWN" if break_down else
-             "NEAR_RESISTANCE" if near_resistance else
-             "NEAR_SUPPORT" if near_support else "NONE")
-    return {"available": True, "support": support, "resistance": resistance,
-            "up_blocked": up_blocked, "down_blocked": down_blocked,
-            "break_up": bool(break_up), "break_down": bool(break_down),
-            "event": event}
-
-def _level_decision_context(df, price, atr, seconds_left, target, mom3, rsi, rvol, whale):
-    """Unified price-structure decision for the OFFICIAL signal only.
-
-    Look for repeatedly tested zones, current rejection/continuation, and the
-    remaining time relative to target distance. No fixed BTC dollar limits.
-    """
-    ctx = {"event":"NONE", "veto":None, "reversal":None,
-           "support":None, "resistance":None, "breakout":None}
-    if len(df) < 26 or not np.isfinite(atr) or atr <= 0:
-        return ctx
-    past = df.iloc[-65:-3]
-    recent = df.iloc[-3:]
-    if len(past) < 20:
-        return ctx
-    support = float(past["low"].min())
-    resistance = float(past["high"].max())
-    tol = float(atr) * .40
-    upper_tests = int((past["high"] >= resistance-tol).sum())
-    lower_tests = int((past["low"] <= support+tol).sum())
-    latest = recent.iloc[-1]
-    previous = recent.iloc[-2]
-    close = float(latest["close"])
-    prev_close = float(previous["close"])
-    op = float(latest["open"])
-    hi = float(latest["high"])
-    lo = float(latest["low"])
-    volume_ok = bool(rvol >= 1.05)
-    whale = whale if isinstance(whale,dict) else {}
-    buy = float(whale.get("buy30") or 0)
-    sell = float(whale.get("sell30") or 0)
-    bearish_pressure = mom3 < 0 and (rsi < 52 or sell > buy)
-    bullish_pressure = mom3 > 0 and (rsi > 48 or buy > sell)
-    # Breakout confirmation uses direction, continuation and volume/impulse.
-    breakout_up = (close > resistance+tol and prev_close > resistance
-                   and close >= prev_close and (volume_ok or mom3 > .04))
-    breakout_down = (close < support-tol and prev_close < support
-                     and close <= prev_close and (volume_ok or mom3 < -.04))
-    ctx.update(support=support,resistance=resistance,
-               resistance_tests=upper_tests,support_tests=lower_tests)
-    if breakout_up:
-        ctx.update(event="BREAKOUT_UP",breakout="UP")
-        return ctx
-    if breakout_down:
-        ctx.update(event="BREAKOUT_DOWN",breakout="DOWN")
-        return ctx
-    # A rejection may begin with a wick, but requires a counter-move.
-    rejected_resistance = (upper_tests >= 2
-        and float(recent["high"].max()) >= resistance-tol
-        and close < resistance and close < prev_close and bearish_pressure)
-    rejected_support = (lower_tests >= 2
-        and float(recent["low"].min()) <= support+tol
-        and close > support and close > prev_close and bullish_pressure)
-    if rejected_resistance:
-        ctx.update(event="RESISTANCE_REJECTION",veto="UP",reversal="DOWN")
-    elif rejected_support:
-        ctx.update(event="SUPPORT_REJECTION",veto="DOWN",reversal="UP")
-    else:
-        # At an established boundary, don't chase an old trend into a new
-        # counter-direction candle; no automatic opposite signal.
-        if upper_tests >= 2 and resistance-tol <= price <= resistance+tol and close < op:
-            ctx.update(event="RESISTANCE_WARNING",veto="UP")
-        elif lower_tests >= 2 and support-tol <= price <= support+tol and close > op:
-            ctx.update(event="SUPPORT_WARNING",veto="DOWN")
-    # Close to settlement, countertrend calls need plausible target crossing.
-    # Use observed recent volatility, not a fixed dollar or seconds cutoff.
-    if ctx["reversal"] and seconds_left is not None and target is not None:
-        seconds = max(0.,float(seconds_left))
-        recent_speed = float(recent["close"].diff().abs().dropna().mean()) / 60.
-        travel = max(recent_speed, float(atr)/60.*.35) * seconds
-        distance = float(price)-float(target)
-        required = max(0.,distance) if ctx["reversal"]=="DOWN" else max(0.,-distance)
-        if seconds <= 0 or required > travel:
-            ctx["reversal"] = None
-            ctx["event"] += "_TARGET_UNREACHABLE"
-    return ctx
-
-OPENING_TARGET_LEVEL_MIN_DISTANCE_USD = 60.0
-def _opening_level_gate(df, price, atr, rvol, target=None):
-    """Opening protection based on the SAME previous 20 candles as the chart.
-
-    Block chasing a boundary, not a confirmed counter-direction rejection.
-    A verified break can authorize continuation. This is an opening-entry
-    gate, not a prohibition throughout the entire round.
-    """
-    result = {"blocked": ["UP", "DOWN"], "reason": "LEVEL_DATA_INSUFFICIENT",
-              "support": None, "resistance": None,
-              "break_up": False, "break_down": False}
-    if (df is None or len(df) < 21 or price is None or target is None
-            or not np.isfinite(float(price)) or not np.isfinite(float(target))
-            or not np.isfinite(float(atr)) or float(atr) <= 0):
-        return result
-    ctx = _structure_context(df, float(price), float(atr), rvol)
-    if not ctx.get("available"):
-        return result
-    support, resistance = ctx["support"], ctx["resistance"]
-    width = float(atr) * .65
-    support_distance = abs(float(target) - support)
-    resistance_distance = abs(float(target) - resistance)
-    near_support = support_distance <= width
-    near_resistance = resistance_distance <= width
-    target_width = max(width, OPENING_TARGET_LEVEL_MIN_DISTANCE_USD)
-    first_signal_blocked = {}
-    if resistance_distance <= target_width and not (ctx["break_up"] and price > resistance):
-        first_signal_blocked["UP"] = "Target cerca de la resistencia · esperando ruptura alcista"
-    if support_distance <= target_width and not (ctx["break_down"] and price < support):
-        first_signal_blocked["DOWN"] = "Target cerca del soporte · esperando ruptura bajista"
-    blocked = []
-    if near_resistance and not ctx["break_up"]:
-        blocked.append("UP")
-    if near_support and not ctx["break_down"]:
-        blocked.append("DOWN")
-    # When the target is clear, a live approach to the boundary also requires
-    # rejection/breakout evidence before chasing through the level.
-    if abs(float(price)-resistance) <= width and not ctx["break_up"]:
-        blocked.append("UP")
-    if abs(float(price)-support) <= width and not ctx["break_down"]:
-        blocked.append("DOWN")
-    result.update(blocked=list(dict.fromkeys(blocked)),
-                  first_signal_blocked=first_signal_blocked,
-                  reason="OPENING_LEVEL_CAUTION" if blocked else "NONE",
-                  support=support, resistance=resistance,
-                  break_up=ctx["break_up"], break_down=ctx["break_down"])
-    return result
 
 def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whale=None):
     one=add_indicators(df); three=_resample_indicators(df,3); five=_resample_indicators(df,5)
@@ -835,40 +699,13 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         "macd1":float(l1["macd_hist"]),"macd3":float(l3["macd_hist"]),"vol_ratio":rvol,
         "mom3":mom3,"target_atr":target_atr,"distance":distance,
         "price_ema9_atr":(price-float(l1["ema9"]))/atr,
-        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR",
+        "ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR" if l1["ema9"]<l1["ema21"] else "NEUTRAL",
         "trend3":d3,"impulse_internal":impulse,"flow_context_internal":flow_context}
     route_view = _entry_route_checks(route_input, seconds_left)
     eligible = {side:[route for route in route_view["sides"].get(side,[]) if route["complete"]]
                 for side in ("UP","DOWN")}
-    # One coherent structure evaluation, shared by all official entry routes.
-    # PRESEÑAL is computed separately and is not modified.
-    structure = _structure_context(df, price, atr, rvol)
-    levels = _level_decision_context(
-        df, price, atr, seconds_left, target, mom3, rsi1, rvol, whale)
-    structure["level_decision"] = levels
-    if levels["veto"] in ("UP", "DOWN"):
-        eligible[levels["veto"]] = []
-    if levels["reversal"] in ("UP", "DOWN"):
-        side = levels["reversal"]
-        opposite = "DOWN" if side == "UP" else "UP"
-        if not eligible[opposite]:
-            eligible[side].append({
-                "name": "RECHAZO ESTRUCTURAL CONFIRMADO",
-                "checks": [("Nivel probado previamente", True),
-                           ("Rechazo y presión actual", True),
-                           ("Tiempo y distancia al target compatibles", True)],
-                "met": 3, "total": 3, "complete": True})
-    # Preserve chart-level protection; confirmed breakouts may pass it.
-    if structure["up_blocked"] and levels["breakout"] != "UP":
-        eligible["UP"] = []
-    if structure["down_blocked"] and levels["breakout"] != "DOWN":
-        eligible["DOWN"] = []
-    # Mandatory boundary gate on the OFFICIAL entry candidate, independent
-    # of route scoring or EMA momentum. Presignal is untouched.
-    opening_levels = _opening_level_gate(df, price, atr, rvol, target)
-    structure["opening_level_gate"] = opening_levels
-    for blocked_side in opening_levels["blocked"]:
-        eligible[blocked_side] = []
+
+
     choices = [side for side in ("UP","DOWN") if eligible[side]]
     candidate = choices[0] if len(choices)==1 else None
     quality = eligible[candidate][0]["name"] if candidate else "SIN CONFIRMACIÓN" if not choices else "EVIDENCIA CONTRADICTORIA"
@@ -886,7 +723,7 @@ def _signal_engine_without_trace(df, target, seconds_left, live_price=None, whal
         evidence = (1-weight)*evidence + weight*float(np.clip(target_atr, -2, 2))*3
     up_probability=float(np.clip(50+evidence*7,5,95)); down_probability=100-up_probability
     momentum="ALCISTA" if d3=="UP" else "BAJISTA" if d3=="DOWN" else "NEUTRAL"
-    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"structure_internal":structure,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
+    return {"price":price,"candle_price":candle_price,"rsi":rsi1,"rsi3":rsi3,"rsi5":rsi5,"mom3":mom3,"mom5":mom5,"mom15":mom15,"vol_ratio":rvol,"ema":"BULL" if l1["ema9"]>l1["ema21"] else "BEAR" if l1["ema9"]<l1["ema21"] else "NEUTRAL","technical_score":evidence,"target_score":target_atr,"final_score":evidence,"distance":distance,"distance_pct":distance_pct,"momentum":momentum,"up_probability":round(up_probability),"down_probability":round(down_probability),"candidate":candidate,"quality":quality,"trend3":d3,"trend5":d5,"adx":adx5,"adx3":adx3,"plus_di":float(l5["plus_di"]),"minus_di":float(l5["minus_di"]),"macd3":float(l3["macd_hist"]),"macd5":float(l5["macd_hist"]),"atr":atr,"vwap":vwap,"vwap_atr":vwap_atr,"target_atr":target_atr,"impulse_internal":impulse,"entry_route_internal":quality,"flow_support_internal":flow_support,"flow_context_internal":flow_context,"macd1":float(l1["macd_hist"]),"price_ema9_atr":(price-float(l1["ema9"]))/atr}
 
 def _retention_assessment(state, signal):
     """Use the same evidence families as entry/reversal decisions."""
@@ -932,7 +769,7 @@ def _direction_evidence(signal):
         families["trend"] = "UP" if ema == "BULL" else "DOWN"
     trend = signal.get("trend3")
     if trend in ("UP", "DOWN"):
-        families["structure"] = trend
+        families["trend3"] = trend
     rsi = _plan_number(signal.get("rsi"))
     if rsi is not None and abs(rsi - 50) >= 3:
         families["oscillator"] = "UP" if rsi > 50 else "DOWN"
@@ -1090,15 +927,32 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     clear_pending()
 
 def _execution_signal(df, target, seconds_left, live_price, source, market=None, ut_live_price=None):
-    """Señal oficial de ejecución: cerebro BTC Signal 188 (estructura, niveles y flujo)."""
-    ut_direction = _round_ut_direction(df, ut_live_price, market)
-    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=_recent_flow())
-    sig.update(ut_direction=ut_direction, ut_replaced=None)
-    sig.update(price_source=source, data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION)
-    sig["price_observed_at"] = (getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
-                                if live_price is not None else None)
+    """Official signal: real candles of the current 15-minute market only."""
+    opened, closed = _market_round_times(market)
+    df = df.loc[(df["time"] >= opened) & (df["time"] < closed)].copy().sort_values("time")
+    if df.empty:
+        raise ValueError("Esperando la primera vela de esta ronda.")
+    # Only a same-venue, timestamped tick may update the actual open candle.
+    observed = getattr(_PRICE_OBSERVATIONS, "values", {}).get(source)
+    if (source == df.attrs.get("candle_source") and live_price is not None and observed is not None
+            and opened.timestamp() <= observed < closed.timestamp()):
+        tick_time = pd.to_datetime(observed, unit="s", utc=True)
+        idx = df.index[-1]
+        received = pd.to_datetime(df.attrs.get("received_at"), utc=True, errors="coerce")
+        if (df.at[idx,"time"] == tick_time.floor("min")
+                and not pd.isna(received) and tick_time >= received):
+            df.at[idx,"close"] = live_price
+            df.at[idx,"high"] = max(df.at[idx,"high"], live_price)
+            df.at[idx,"low"] = min(df.at[idx,"low"], live_price)
+    ut_direction = _round_ut_direction(df, None, market)
+    sig = _signal_engine_without_trace(df, target, seconds_left, live_price, whale=_recent_flow(opened))
+    sig.update(ut_direction=ut_direction, ut_replaced=None, price_source=source,
+               data_valid=True, engine_revision=SIGNAL_ENGINE_REVISION,
+               price_observed_at=observed, candle_count=len(df),
+               candle_source=df.attrs.get("candle_source"),
+               latest_candle_at=df.iloc[-1]["time"].isoformat(),
+               candle_received_at=df.attrs.get("received_at"))
     return sig
-
 
 engine=types.SimpleNamespace(**{n:globals()[n] for n in ['_confirmation_without_trace', '_entry_route_checks', '_execution_signal', '_fetch_btc_candle_source', '_fetch_current_btc_candles', '_indicator_frame', '_internal_impulse_context', '_plan_number', '_resample_indicators', '_reset_withdrawal', '_round_opening_crosscheck', '_signal_engine_without_trace', '_round_ut_direction', '_chart_ut_markers', '_direction_consistent', '_direction_evidence', '_valid_live_observation', '_validate_btc_candle_frame', 'add_indicators', 'extract_kalshi_btc_price', 'get_event_ticker_from_market', 'get_no_ask', 'get_seconds_remaining', 'get_target_from_market', 'get_yes_ask', 'new_round_state', 'numeric_kalshi_price']})
 import csv
@@ -1282,6 +1136,7 @@ class MarketData:
         return m
 
     def signal(self, market):
+        self.candles = engine._fetch_current_btc_candles(market)
         source = 'KALSHI LIVE'
         try:
             event = engine.get_event_ticker_from_market(market)
@@ -1294,12 +1149,8 @@ class MarketData:
             tick = requests.get('https://api.exchange.coinbase.com/products/BTC-USD/ticker',
                                 params={'_':int(time.time())}, timeout=6).json()
             price = engine._valid_live_observation(tick.get('price'),tick.get('time'),'COINBASE')
-        if self.candles is None or time.monotonic()-self.candle_at >= 5:
-            self.candles = engine._fetch_current_btc_candles()
-            self.candle_at = time.monotonic()
-        age = (utcnow()-self.candles.iloc[-1]['time'].to_pydatetime()).total_seconds()
-        if not -5 <= age <= 120:
-            raise ValueError('Velas atrasadas: esperando actualización.')
+        if self.candles.iloc[-1]['time'] != pd.Timestamp.now(tz="UTC").floor("min"):
+            self.candles = engine._fetch_current_btc_candles(market)
         remaining = engine.get_seconds_remaining(market)
         sig = engine._execution_signal(self.candles,engine.get_target_from_market(market),remaining,price,source,
                                         market=market,ut_live_price=price if source=='COINBASE' else None)
@@ -1352,71 +1203,58 @@ def fill_book(levels, quantity, limit=None):
             return total/quantity
     return None
 
-# Reserva estimada por contrato. El registro usa las comisiones reales.
-BUY_RESERVE_CENTS = 2
+# BTC 15m: tarifa taker estándar de Kalshi (M=1).
+# No existe una reserva fija: el importe se calcula sobre precio y cantidad.
+# La cuenta directa usa precisión de $0.0001 y contratos de hasta 2 decimales.
+def buy_quantity_step(market):
+    return Decimal('1') if market.get('fractional_trading_enabled') is False else Decimal('0.01')
 
-def entry_problem(asks, budget, settings, side):
+def buy_unit_cost(price_cents, step):
+    price = Decimal(str(price_cents)) / 100
+    # La fórmula oficial se redondea a 6 decimales por ejecución.
+    # Calcularla por cantidad mínima contempla ejecuciones fragmentadas.
+    fee = (Decimal('0.07') * step * price * (1-price)).quantize(
+        Decimal('0.000001'), rounding='ROUND_CEILING')
+    return price * step + fee
+
+def buy_total(count, price_cents, step=Decimal('0.01')):
+    # Coste máximo estimado al límite de la orden, incluida la comisión.
+    return (Decimal(str(count)) / step * buy_unit_cost(price_cents, step)).quantize(
+        Decimal('0.0001'), rounding='ROUND_CEILING')
+
+def entry_problem(asks, budget, settings, side, step=Decimal('0.01')):
     if not asks:
         return f'{side} sin ofertas ASK.'
     best=min(p for p,q in asks)
     low,high=settings['min_entry_cents'],settings['max_entry_cents']
     if best < low or best > high:
         return f'{side} ASK {best:g} ¢ fuera del rango {low:g}–{high:g} ¢.'
-    eligible=[p for p,q in asks if 0<p<=high and q>=1]
+    eligible=[p for p,q in asks if 0<p<=high and Decimal(str(q))>=step]
     if not eligible:
-        return f'{side} sin contratos enteros disponibles dentro del límite.'
-    needed=Decimal(str(min(eligible)))+BUY_RESERVE_CENTS
-    if Decimal(str(budget))*100 < needed:
-        return f'Presupuesto insuficiente para {side} · ${budget:.4f} disponible · mínimo con reserva ${needed/100:.4f}.'
+        return f'{side} sin cantidad disponible dentro del límite.'
+    needed=buy_total(step,min(eligible),step)
+    if Decimal(str(budget)) < needed:
+        return f'Presupuesto insuficiente para {side} · ${budget:.4f} disponible · costo mínimo estimado ${needed:.4f} con comisión de Kalshi.'
     return None
 
-def bounded_buy(asks,budget,maximum):
+def bounded_buy(asks,budget,maximum,step=Decimal('0.01')):
     # Maximizar la cantidad que cabe incluso si todo se llena al peor precio.
-    available=best_qty=0
-    best_limit=0
+    available=Decimal('0')
+    best_qty=Decimal('0')
+    best_limit=Decimal('0')
+    cash=Decimal(str(budget)).quantize(Decimal('0.0001'),rounding='ROUND_FLOOR')
     for price,size in sorted(asks):
-        if not 0<price<=maximum or size<1:
+        if not 0<price<=maximum or size<=0:
             continue
-        cap=Decimal(str(price)).quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+        cap=Decimal(str(price)).quantize(Decimal('0.01'),rounding='ROUND_CEILING')
         if cap>Decimal(str(maximum)):
             continue
-        available+=int(size)
-        qty=min(available,int(Decimal(str(budget))*100//(cap+BUY_RESERVE_CENTS)))
+        available+=Decimal(str(size))
+        unit=buy_unit_cost(cap,step)
+        qty=min(available//step,cash//unit)*step
         if qty>best_qty:
-            best_qty,best_limit=qty,float(cap)
-    return best_qty,best_limit
-
-def size_for_budget(levels, dollars, fee_cents, limit):
-    """Calcula contratos disponibles dentro del límite y presupuesto.
-    Devuelve la cantidad parcial realmente disponible; nunca exige agotar el presupuesto.
-    fee_cents se conserva para compatibilidad con el modo de simulación.
-    """
-    remaining = Decimal(str(dollars)) * 100
-    fee = Decimal(str(fee_cents))
-    quantity = 0
-    value = Decimal('0')
-    for raw_price, raw_size in sorted(levels):
-        price = Decimal(str(raw_price))
-        if price > Decimal(str(limit)):
-            continue
-        unit = price + fee
-        if unit <= 0:
-            continue
-        available = int(Decimal(str(raw_size)))
-        if available <= 0:
-            continue
-        affordable = int(remaining // unit)
-        if affordable <= 0:
-            break
-        take = min(available, affordable)
-        quantity += take
-        value += price * take
-        remaining -= unit * take
-        if take < available:
-            break
-    if quantity <= 0:
-        return None
-    return quantity, float(value / quantity)
+            best_qty,best_limit=qty,cap
+    return float(best_qty),float(best_limit)
 
 class Bot:
     def __init__(self, db_path=None, feed=None):
@@ -1597,17 +1435,16 @@ class Bot:
         allocation = progression['budget'] if progression['enabled'] else total['cash']*s['risk_pct']/100
         budget = min(max(0.0,total['cash']), allocation)
         if budget<=0:return 'Saldo disponible agotado.'
-        entry_fee_rate = BUY_RESERVE_CENTS
+        step=buy_quantity_step(market)
         asks=book[side]['asks']
-        error = entry_problem(asks, budget, s, side)
+        error=entry_problem(asks,budget,s,side,step)
         if error:
             return error
-        sized=size_for_budget(asks,budget,entry_fee_rate,s['max_entry_cents'])
-        if not sized:
+        quantity,price=bounded_buy(asks,budget,s['max_entry_cents'],step)
+        if not quantity:
             return 'Sin cantidad ejecutable en el libro actual.'
-        quantity,price=sized
-        fee=quantity*entry_fee_rate/100
-        cost=price*quantity/100+fee
+        cost=float(buy_total(quantity,price,step))
+        fee=cost-price*quantity/100
         if cost>budget+1e-8 or cost>total['cash']+1e-8:return 'La compra supera el importe o el saldo disponible.'
         return self._execute_entry(market,book,side,quantity,price,fee,cost,signal,routes)
 
@@ -2113,8 +1950,8 @@ class ConnectedBot(Bot):
     def _intent(self,action,side,ticker,count,limit,plan):
         import uuid
         if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
-        if action=='buy' and Decimal(str(count))*(Decimal(str(limit))+BUY_RESERVE_CENTS)>Decimal(str(plan['budget']))*100:
-            raise ValueError('El importe máximo con reserva supera el presupuesto.')
+        if action=='buy' and buy_total(count,limit,Decimal(str(plan.get('quantity_step','0.01'))))>Decimal(str(plan['budget'])):
+            raise ValueError('El costo estimado con la comisión de Kalshi supera el presupuesto.')
         client_id=str(uuid.uuid4());yes_price=limit if side=='UP' else 100-limit
         book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
         body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
@@ -2236,14 +2073,15 @@ class ConnectedBot(Bot):
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
         asks=fresh[side]['asks']
-        error=entry_problem(asks,budget,self.settings,side)
+        step=buy_quantity_step(market)
+        error=entry_problem(asks,budget,self.settings,side,step)
         if error:
             return error
-        qty,limit=bounded_buy(asks,budget,limit)
+        qty,limit=bounded_buy(asks,budget,limit,step)
         if not qty:
             return 'Sin cantidad ejecutable dentro del presupuesto.'
         plan={'reverse':False,'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
+              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,'quantity_step':str(step),
               'martingale_level':progression['level'] if progression['enabled'] else None}
         access_allowed = getattr(self, 'access_allowed', None)
         if access_allowed is not None and not access_allowed():
