@@ -1652,6 +1652,8 @@ class KalshiAccount:
         self.environment=environment;self._key_id=key_id.strip();self._transport=transport
         self._balance_lock=threading.RLock();self._request_lock=threading.RLock()
         self._balance_value=None;self._balance_time=0
+        self._balance_by_exchange={};self._balance_last_request=0
+        self._balance_has_breakdown=False
         self._retry_deadlines = {}
         self._retry_delays = {}
         self.identity=hashlib.sha256((environment+':'+self._key_id).encode()).hexdigest()[:24]
@@ -1727,14 +1729,42 @@ class KalshiAccount:
             if not cursor:return items
             params['cursor']=cursor
         raise ValueError('Consulta demasiado extensa; no se supone un resultado incompleto.')
+    def _read_balance(self, params=None):
+        # El endpoint tiene una cuota propia de una consulta por segundo en el nivel básico.
+        delay=1.05-(time.monotonic()-self._balance_last_request)
+        if self._balance_last_request and delay>0:
+            time.sleep(delay)
+        self._balance_last_request=time.monotonic()
+        result=self.request('GET','/portfolio/balance',params)
+        if result.get('balance_dollars') is not None:
+            value=_plan_number(result['balance_dollars'])
+        else:
+            cents=_plan_number(result.get('balance'))
+            value=None if cents is None else cents/100
+        if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
+        return value,result
+
     def balance(self):
         with self._balance_lock:
             if self._balance_value is not None and time.monotonic()-self._balance_time<5:
                 return self._balance_value
-            value=_plan_number(self.request('GET','/portfolio/balance').get('balance'))
-            if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
-            self._balance_value=value/100;self._balance_time=time.monotonic()
-            return self._balance_value
+            value,result=self._read_balance()
+            self._balance_has_breakdown=isinstance(result.get('balance_breakdown'),list)
+            self._balance_value=value;self._balance_time=time.monotonic()
+            return value
+
+    def market_balance(self, exchange_index):
+        # La compra usa la misma cuenta que la orden, no la suma de todos los exchanges.
+        with self._balance_lock:
+            cached=self._balance_by_exchange.get(exchange_index)
+            if cached is not None and time.monotonic()-cached[1]<5:
+                return cached[0]
+            params={'exchange_index':exchange_index}
+            if self._balance_has_breakdown:
+                params['subaccount']=0
+            value,_=self._read_balance(params)
+            self._balance_by_exchange[exchange_index]=(value,time.monotonic())
+            return value
     def order(self,intent):
         if intent['order_id']:
             return self.request('GET','/portfolio/orders/'+quote(intent['order_id'],safe=''))['order']
@@ -1959,6 +1989,8 @@ class ConnectedBot(Bot):
               'time_in_force':'fill_or_kill' if action=='buy' else 'immediate_or_cancel',
               'self_trade_prevention_type':'taker_at_cross','reduce_only':action=='sell',
               'cancel_order_on_pause':True}
+        if action=='buy':
+            body['exchange_index']=plan['exchange_index']
         plan={**plan,'body':body}
         self.db.execute('INSERT INTO account_orders VALUES (?,?,?,?,?,?,?,?)',
                         (client_id,ticker,action,side,None,'pending',dumps(plan),stamp()))
@@ -1971,6 +2003,12 @@ class ConnectedBot(Bot):
         except KalshiAPIError as exc:
             if exc.code in (400,401,403,404,422,429):
                 self.db.execute("UPDATE account_orders SET status='rejected' WHERE client_id=?",(client_id,));self.db.commit()
+            if action=='buy' and exc.code==400 and 'insufficient_balance' in str(exc):
+                cost=buy_total(count,limit,Decimal(str(plan['quantity_step'])))
+                exc.args=(f'Kalshi rechazó la compra: saldo insuficiente. Exchange {plan["exchange_index"]} · '
+                          f'saldo del mercado ${plan["market_cash"]:.4f} · total ${plan["account_cash"]:.4f} · '
+                          f'{side} {count:g} contratos a {limit:g} ¢ · costo estimado ${cost:.4f} · '
+                          f'presupuesto ${plan["budget"]:.4f}.',)
             raise
         self.reconcile_orders()
     def reconcile_orders(self):
@@ -2068,6 +2106,20 @@ class ConnectedBot(Bot):
         cash=min(self.totals()['cash'],self.account_cash)
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
         budget=min(cash,allocation)
+        # La API de Kalshi divide el efectivo entre exchanges. BTC 15m pertenece
+        # a Exchange 2; se prioriza el índice publicado en el mercado.
+        exchange_index=market.get('exchange_index')
+        if isinstance(exchange_index,bool) or not isinstance(exchange_index,int) or exchange_index<0:
+            if str(market.get('ticker','')).startswith('KXBTC15M-'):
+                exchange_index=2
+            else:
+                return 'Kalshi no informó el exchange del mercado.'
+        market_cash=self.account.market_balance(exchange_index)
+        requested_budget=budget
+        budget=min(budget,market_cash)
+        if budget<=0:
+            return (f'Kalshi · Exchange {exchange_index}: ${market_cash:.4f} disponibles · '
+                    f'cuenta total ${self.account_cash:.4f} · presupuesto ${requested_budget:.4f}.')
         limit=int(self.settings['max_entry_cents'])
         self._position_check(market['ticker'],0)
         fresh=self.feed.book(market['ticker'])
@@ -2076,12 +2128,17 @@ class ConnectedBot(Bot):
         step=buy_quantity_step(market)
         error=entry_problem(asks,budget,self.settings,side,step)
         if error:
+            if market_cash<requested_budget:
+                return (f'{error} · Exchange {exchange_index}: ${market_cash:.4f} · '
+                        f'cuenta total ${self.account_cash:.4f}.')
             return error
         qty,limit=bounded_buy(asks,budget,limit,step)
         if not qty:
             return 'Sin cantidad ejecutable dentro del presupuesto.'
         plan={'reverse':False,'tp_pct':self.settings['take_profit_pct'],
               'sl_pct':self.settings['stop_loss_pct'],'budget':budget,'quantity_step':str(step),
+              'exchange_index':exchange_index,'market_cash':market_cash,
+              'account_cash':self.account_cash,'requested_budget':requested_budget,
               'martingale_level':progression['level'] if progression['enabled'] else None}
         access_allowed = getattr(self, 'access_allowed', None)
         if access_allowed is not None and not access_allowed():
