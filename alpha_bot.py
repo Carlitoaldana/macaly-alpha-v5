@@ -1117,45 +1117,37 @@ def fill_book(levels, quantity, limit=None):
             return total/quantity
     return None
 
-# Reserva estimada por contrato. El registro usa las comisiones reales.
+# Compra por presupuesto en dólares; cantidad fraccionaria interna.
 def buy_max_cost_cents(count, price):
-    # Standard taker fee, rounded up to a cent per contract conservatively.
-    p = Decimal(str(price)) / 100
-    fee = (Decimal('7') * (min(p, Decimal('0.5'))) * (1-min(p, Decimal('0.5')))).to_integral_value(rounding='ROUND_CEILING')
-    return Decimal(str(count)) * (Decimal(str(price)) + fee)
+    q=Decimal(str(count)); p=Decimal(str(price))/100
+    return q*Decimal(str(price))+(7*q*p*(1-p)).to_integral_value(rounding='ROUND_CEILING')
 
-# Conservative upper bound for preliminary sizing only.
-BUY_RESERVE_CENTS = 2
+def affordable_quantity(budget, price, available):
+    cents=Decimal(str(budget))*100
+    cap=Decimal(str(price))
+    lo=0; hi=max(0,int(min(Decimal(str(available)),cents/cap)*100))
+    while lo<hi:
+        mid=(lo+hi+1)//2
+        if buy_max_cost_cents(Decimal(mid)/100,cap)<=cents: lo=mid
+        else: hi=mid-1
+    return float(Decimal(lo)/100)
 
 def entry_problem(asks, budget, settings, side):
-    if not asks:
-        return f'{side} sin ofertas ASK.'
+    if not asks: return f'{side} sin ofertas ASK.'
     best=min(p for p,q in asks)
     low,high=settings['min_entry_cents'],settings['max_entry_cents']
-    if best < low or best > high:
-        return f'{side} ASK {best:g} ¢ fuera del rango {low:g}–{high:g} ¢.'
-    eligible=[p for p,q in asks if 0<p<=high and q>=1]
-    if not eligible:
-        return f'{side} sin contratos enteros disponibles dentro del límite.'
-    needed=buy_max_cost_cents(1,min(eligible))
-    if Decimal(str(budget))*100 < needed:
-        return f'Presupuesto insuficiente para {side} · ${budget:.4f} disponible · mínimo con reserva ${needed/100:.4f}.'
+    if best<low or best>high: return f'{side} ASK {best:g} ¢ fuera del rango {low:g}–{high:g} ¢.'
     return None
 
 def bounded_buy(asks,budget,maximum):
-    # Maximizar la cantidad que cabe incluso si todo se llena al peor precio.
-    available=best_qty=0
-    best_limit=0
+    available=Decimal('0'); best_qty=best_limit=0
     for price,size in sorted(asks):
-        if not 0<price<=maximum or size<1:
-            continue
-        cap=Decimal(str(price)).quantize(Decimal("0.01"), rounding="ROUND_CEILING")
-        if cap>Decimal(str(maximum)):
-            continue
-        available+=int(size)
-        qty=min(available,int(Decimal(str(budget))*100//buy_max_cost_cents(1,cap)))
-        if qty>best_qty:
-            best_qty,best_limit=qty,float(cap)
+        if not 0<price<=maximum or size<=0: continue
+        cap=Decimal(str(price)).quantize(Decimal('0.01'),rounding='ROUND_CEILING')
+        if cap>Decimal(str(maximum)): continue
+        available+=Decimal(str(size))
+        qty=affordable_quantity(budget,cap,available)
+        if qty>best_qty: best_qty,best_limit=qty,float(cap)
     return best_qty,best_limit
 
 def size_for_budget(levels, dollars, fee_cents, limit):
@@ -1202,7 +1194,7 @@ class Bot:
             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS rounds(ticker TEXT PRIMARY KEY,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS trades(
-              id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, side TEXT NOT NULL, quantity INTEGER NOT NULL,
+              id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, side TEXT NOT NULL, quantity REAL NOT NULL,
               entry REAL NOT NULL, entry_fee REAL NOT NULL, opened TEXT NOT NULL,
               exit REAL, exit_fee REAL, closed TEXT, reason TEXT, pnl REAL,
               tp INTEGER, sl INTEGER, exit_seconds INTEGER, reverse INTEGER);
@@ -1886,9 +1878,9 @@ class ConnectedBot(Bot):
             self.account_cash=self.account.balance(force=True)
             self.balance_at=time.monotonic()
             budget=min(Decimal(str(plan['budget'])),Decimal(str(self.account_cash)))
-            count=min(count,int(budget*100//buy_max_cost_cents(1,limit)))
-            if count<1:
-                raise ValueError(f'Saldo disponible ${self.account_cash:.2f}; no alcanza para un contrato a {limit:g}¢ con comisión.')
+            count=affordable_quantity(budget,limit,count)
+            if count<=0:
+                raise ValueError(f'Importe ${budget:.2f} sin cantidad ejecutable a {limit:g}¢.')
             plan={**plan,'budget':float(budget),'available_cash':self.account_cash,'max_cost':float(buy_max_cost_cents(count,limit)/100)}
         client_id=str(uuid.uuid4());yes_price=limit if side=='UP' else 100-limit
         book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
