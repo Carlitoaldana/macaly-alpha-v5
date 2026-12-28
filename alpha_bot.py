@@ -1589,6 +1589,7 @@ class KalshiAccount:
         # These are the order-write and balance endpoints used by this client.
         bucket = {
             ('GET', '/portfolio/balance'): 'balance',
+            ('GET', '/portfolio/subaccounts/balances'): 'balance',
             ('POST', '/portfolio/events/orders'): 'write',
             ('POST', '/portfolio/intra_exchange_instance_transfer'): 'transfer',
         }.get((method, path), 'read')
@@ -1653,6 +1654,41 @@ class KalshiAccount:
             if not cursor:return items
             params['cursor']=cursor
         raise ValueError('Consulta demasiado extensa; no se supone un resultado incompleto.')
+    def _btc_balances(self):
+        # Kalshi returns fixed-point dollars for each existing account/index pair.
+        if not getattr(self,'_scoped_reads',False):
+            try:
+                data=self.request('GET','/portfolio/subaccounts/balances')
+            except KalshiAPIError as exc:
+                if exc.code not in (403,404):raise
+                self._scoped_reads=True
+            else:
+                rows=data.get('subaccount_balances')
+                if not isinstance(rows,list) or data.get('cursor'):
+                    raise ValueError('Desglose de saldos incompleto.')
+                funds={}
+                for row in rows:
+                    if not isinstance(row,dict) or type(row.get('subaccount_number')) is not int:
+                        raise ValueError('Subcuenta no verificable.')
+                    if row['subaccount_number']!=0:continue
+                    index=row.get('exchange_index')
+                    if type(index) is not int or index in funds:
+                        raise ValueError('Índice de saldo inválido o duplicado.')
+                    try:
+                        raw=row['balance']
+                        if not isinstance(raw,str):raise ValueError
+                        value=Decimal(raw)
+                        if not value.is_finite() or value<0 or value!=value.quantize(Decimal('0.0001')):
+                            raise ValueError
+                    except (ArithmeticError,ValueError,KeyError):
+                        raise ValueError('Saldo de Kalshi no verificable.') from None
+                    funds[index]=value
+                if rows and not funds:
+                    raise ValueError('La clave no permite consultar la cuenta principal.')
+                return funds.get(0,Decimal(0)),funds.get(2,Decimal(0))
+        # Compatibility with keys limited to the primary balance endpoint.
+        return self._primary_balance(0),self._primary_balance(2)
+
     def _primary_balance(self,index):
         data=self.request('GET','/portfolio/balance',{'exchange_index':index,'subaccount':0})
         try:
@@ -1672,8 +1708,7 @@ class KalshiAccount:
                 return self._balance_value
             self.btc_funds=None
             self._balance_value=None
-            default=self._primary_balance(0)
-            crypto=self._primary_balance(2)
+            default,crypto=self._btc_balances()
             self.btc_funds=(default,crypto)
             self._balance_value=float(default+crypto)
             self._balance_time=time.monotonic()
@@ -1876,7 +1911,7 @@ class ConnectedBot(Bot):
                 self.reconcile_orders()
                 if self.pending_orders():
                     raise ValueError('Hay una orden sin confirmar. El bot la comprobará antes de iniciar.')
-                self.account_cash = self.account.balance(force=True)
+                self.account_cash = self.account.balance()
                 self.balance_at = time.monotonic()
                 self.auth_error = None
                 if self.account_cash <= 0:
@@ -2324,7 +2359,7 @@ def _lock_kalshi_file(path):
 
 def _connect_kalshi(controller,payload):
     if time.monotonic()<getattr(controller,'connect_retry_at',0):
-        raise ValueError(f'Espera {math.ceil(controller.connect_retry_at-time.monotonic())} segundos antes de volver a conectar (HTTP 429).')
+        raise KalshiAPIError(429)
     controller.connection_stage='validar el modo y el estado del bot'
     portal = getattr(controller.connection_root, 'portal_account_locks', None) is not None
     if not portal and isinstance(controller.bot,ConnectedBot) and (controller.bot.running or controller.bot.positions()):
@@ -2338,7 +2373,7 @@ def _connect_kalshi(controller,payload):
     try:
         cash=client.balance() # Read only: connecting never submits an order.
     except KalshiAPIError as exc:
-        if exc.code==429:controller.connect_retry_at=client.retry_at
+        if exc.code==429:controller.connect_retry_at=max(client.retry_at,time.monotonic()+2)
         raise
     if portal:
         controller.bot = _portal_connect(controller.connection_root, client, cash)
@@ -3199,7 +3234,29 @@ form.onsubmit=e=>{
   if(cfg.min_entry_cents>cfg.max_entry_cents){toast('El precio mínimo no puede superar el máximo.');return}
   action('settings',cfg);
 };
-$('#testApi').onclick=()=>{const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
+let connectTimer=null,connectFormVersion=0,sentFormVersion=-1;
+function cancelConnectRetry(){
+ clearTimeout(connectTimer);connectTimer=null;
+ $('#testApi').textContent='CONECTAR';
+}
+for(const field of ['#apiKey','#privateKey'])$(field).addEventListener('input',()=>{
+ connectFormVersion++;cancelConnectRetry();
+});
+function retryConnection(seconds){
+ if(sentFormVersion!==connectFormVersion||current?.execution_mode==='live')return;
+ cancelConnectRetry();
+ $('#testApi').textContent='CANCELAR REINTENTO';
+ const attempt=()=>{
+  if(sentFormVersion!==connectFormVersion||current?.execution_mode==='live'){cancelConnectRetry();return}
+  if(pending){connectTimer=setTimeout(attempt,1000);return}
+  cancelConnectRetry();$('#testApi').click();
+ };
+ connectTimer=setTimeout(attempt,Math.max(2,seconds)*1000+300);
+}
+$('#testApi').onclick=()=>{
+ if(connectTimer!==null){cancelConnectRetry();toast('Reintento cancelado.');return}
+ sentFormVersion=connectFormVersion;
+ const key_id=$('#apiKey').value.trim(),pem=$('#privateKey').value;if(!key_id||!pem.trim()){toast('Para REAL completa el API Key ID y la clave privada PEM.');return}if(pending)return;let browser_token;
 try {
   if(!current?.portal_connection){
   const saved=localStorage.getItem(kalshiBrowserKey);
@@ -3517,6 +3574,7 @@ let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
+if(linked&&connectTimer!==null)cancelConnectRetry();
 $('#fundPanel').hidden=!linked;
 setText($('#fundCash'),s.crypto_balance==null?'Actualizando saldos…':'Default: '+money(s.default_balance)+' · Crypto: '+money(s.crypto_balance));
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
@@ -3592,7 +3650,9 @@ function restoreKalshiConnection(snapshot){
     setBrowserNotice('Este navegador bloqueó recuperar la conexión.');
   }
 }
-window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.ok&&reply.kind==='connect_real'){
+window.addEventListener('message',e=>{if(e.source!==window.parent||e.data?.type!=='streamlit:render')return;window.__lastRender=Date.now();const args=e.data.args||{};let reply=args.reply;if(reply&&acknowledged.has(reply.id))reply=null;if(reply?.kind==='connect_real'&&reply.retry_seconds)retryConnection(reply.retry_seconds);
+if(reply?.ok&&reply.kind==='connect_real'){
+  cancelConnectRetry();
   $('#privateKey').value='';
   $('#apiKey').value='';
   if(reply.browser_connection_saved)setBrowserNotice('Conexión guardada en este navegador.');
@@ -3712,8 +3772,11 @@ class Controller:
                 reply['message']='Kalshi responde: '+market['ticker']
                 self.connection={'message':'Consulta pública verificada: '+market['ticker'],'verified_at':stamp()}
             elif action=='connect_real':
-                self.auto_disabled=False
+                self.auto_disabled=True
                 self.connection=_connect_kalshi(self,payload)
+                self.connect_failures=0
+                self.connect_retry_at=0
+                self.auto_disabled=False
                 token=payload.get('browser_token')
                 valid_token=getattr(self.connection_root,'portal_account_locks',None) is None and isinstance(token,str) and len(token)==64 and all(c in '0123456789abcdef' for c in token)
                 if valid_token:
@@ -3741,6 +3804,13 @@ class Controller:
                 raise ValueError('Acción desconocida.')
         except ValueError as e:
             reply.update(ok=False,message=str(e))
+            if action=='connect_real' and isinstance(e,KalshiAPIError) and e.code==429:
+                now=time.monotonic()
+                self.connect_failures=min(6,getattr(self,'connect_failures',0)+1)
+                delay=max(min(60,2**self.connect_failures),math.ceil(getattr(self,'connect_retry_at',0)-now),
+                          math.ceil(getattr(e,'retry_after',0)))
+                self.connect_retry_at=now+delay
+                reply.update(retry_seconds=delay,message=f'Kalshi limitó las consultas (429). Reintento automático en {delay} s. Mantén esta pantalla abierta.')
         except Exception as exc:
             if action=='connect_real':
                 stage=getattr(self,'connection_stage','preparar la conexión')
