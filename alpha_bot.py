@@ -1659,9 +1659,9 @@ class KalshiAccount:
             if not cursor:return items
             params['cursor']=cursor
         raise ValueError('Consulta demasiado extensa; no se supone un resultado incompleto.')
-    def balance(self):
+    def balance(self, force=False):
         with self._balance_lock:
-            if self._balance_value is not None and time.monotonic()-self._balance_time<5:
+            if not force and self._balance_value is not None and time.monotonic()-self._balance_time<5:
                 return self._balance_value
             value=_plan_number(self.request('GET','/portfolio/balance').get('balance'))
             if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
@@ -1882,8 +1882,14 @@ class ConnectedBot(Bot):
     def _intent(self,action,side,ticker,count,limit,plan):
         import uuid
         if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
-        if action=='buy' and buy_max_cost_cents(count,limit)>Decimal(str(plan['budget']))*100:
-            raise ValueError('El importe máximo con reserva supera el presupuesto.')
+        if action=='buy':
+            self.account_cash=self.account.balance(force=True)
+            self.balance_at=time.monotonic()
+            budget=min(Decimal(str(plan['budget'])),Decimal(str(self.account_cash)))
+            count=min(count,int(budget*100//buy_max_cost_cents(1,limit)))
+            if count<1:
+                raise ValueError(f'Saldo disponible ${self.account_cash:.2f}; no alcanza para un contrato a {limit:g}¢ con comisión.')
+            plan={**plan,'budget':float(budget),'available_cash':self.account_cash,'max_cost':float(buy_max_cost_cents(count,limit)/100)}
         client_id=str(uuid.uuid4());yes_price=limit if side=='UP' else 100-limit
         book_side=('bid' if side=='UP' else 'ask') if action=='buy' else ('ask' if side=='UP' else 'bid')
         body={'ticker':ticker,'client_order_id':client_id,'side':book_side,
@@ -1903,6 +1909,8 @@ class ConnectedBot(Bot):
         except KalshiAPIError as exc:
             if exc.code in (400,401,403,404,422,429) or (exc.code == 409 and "fill_or_kill_insufficient_resting_volume" in str(exc)):
                 self.db.execute("UPDATE account_orders SET status='rejected' WHERE client_id=?",(client_id,));self.db.commit()
+            if action=='buy' and exc.code==400 and 'insufficient_balance' in str(exc):
+                raise ValueError(f'Kalshi rechazó compra {side}: saldo consultado ${plan["available_cash"]:.2f}, {count:g} contratos, límite {limit:g}¢, costo máximo ${plan["max_cost"]:.2f}, precio YES enviado {body["price"]}, lado {body["side"]}.') from exc
             raise
         self.reconcile_orders()
     def reconcile_orders(self):
