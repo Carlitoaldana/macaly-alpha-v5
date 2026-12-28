@@ -788,15 +788,9 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
     if state.get("position_open"):
         clear_pending()
         return
-    # Una sola dirección confirmada por ronda. Si el precio cruza el objetivo
-    # al lado contrario, no se autoriza una nueva entrada a ciegas; la dirección
-    # permanece fija y vuelve a estar disponible si recupera su lado.
+    # La primera señal confirmada permanece fija hasta el cierre de la ronda.
     if active in ("UP", "DOWN"):
         clear_pending()
-        distance = _plan_number(signal.get("distance"))
-        if distance is None or candidate != active:
-            state["opening_conflict"] = "Esperando que la señal " + active + " recupere su dirección"
-            return
         state.update(entry_signal_ready=True, opening_conflict=None)
         return
     if candidate not in ("UP", "DOWN"):
@@ -1863,14 +1857,11 @@ class ConnectedBot(Bot):
         rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
         actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
         if abs(actual-expected)>1e-6:
-            reason = f'Posición distinta en {ticker}. Kalshi: {actual:g} contratos. Bot: {expected:g} contratos.'
-            if self.running or self.pause_reason != reason:
-                self.event('PAUSA DE ENTRADAS', reason)
-            self.running=False
-            self.pause_reason=reason
-            raise ValueError(reason)
+            return f'Posición manual o distinta en {ticker}; se omite este mercado sin pausar el bot.'
         resting=self.account.pages('/portfolio/orders','orders',{'ticker':ticker,'status':'resting'})
-        if resting:raise ValueError('Hay órdenes abiertas en ese mercado; no se mezclan con las órdenes de JC.')
+        if any(r.get('ticker')==ticker for r in resting):
+            return 'Hay órdenes abiertas en este mercado; se omite sin pausar el bot.'
+        return None
     def _intent(self,action,side,ticker,count,limit,plan):
         import uuid
         if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
@@ -2001,7 +1992,8 @@ class ConnectedBot(Bot):
         allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
         budget=min(cash,allocation)
         limit=int(self.settings['max_entry_cents'])
-        self._position_check(market['ticker'],0)
+        conflict=self._position_check(market['ticker'],0)
+        if conflict:return conflict
         fresh=self.feed.book(market['ticker'])
         if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
         asks=fresh[side]['asks']
@@ -2046,7 +2038,8 @@ class ConnectedBot(Bot):
                             (price,stamp(),reason,pnl,p['id']))
             self._advance_level(p);self.db.commit();return
         expected=p['quantity']*(1 if p['side']=='UP' else -1)
-        self._position_check(p['ticker'],expected)
+        conflict=self._position_check(p['ticker'],expected)
+        if conflict:return
         if reason == 'TAKE PROFIT AUTOMÁTICO':
             limit = p.get('tp_pct')
             if limit is None:
