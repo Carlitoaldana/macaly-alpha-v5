@@ -1551,6 +1551,13 @@ class Bot:
 class KalshiAPIError(ValueError):
     def __init__(self, code, where='', detail=''):
         self.code=code
+        self.api_code=''
+        try:
+            code_text=json.loads(detail).get('error',{}).get('code','')
+            if isinstance(code_text,str) and code_text.isascii() and code_text.replace('_','').isalnum():
+                self.api_code=code_text[:72]
+        except (ValueError,TypeError,AttributeError):
+            pass
         if code in (401, 403):
             super().__init__(f'Kalshi rechazó la autenticación o los permisos (HTTP {code}). Revisa el API Key ID y su clave privada de producción.')
             return
@@ -1918,6 +1925,8 @@ class ConnectedBot(Bot):
                     raise ValueError('Kalshi confirmó un saldo disponible de $0.00.')
             super().command(name)
             self._funding_account=self.account if name=='start' else None
+            self._transfer_retry_at=0
+            self._transfer_failures=0
             if self._funding_account:
                 self.event('CONTROL','Transferencias automáticas Default → Crypto activas hasta pausar o cerrar.')
 
@@ -1938,7 +1947,10 @@ class ConnectedBot(Bot):
         if pending:
             raise ValueError('Transferencia pendiente de verificar en Kalshi. No se repetirá. ID '+pending['client_id'])
         if not self._funding_enabled():
-            raise ValueError('Transferencia no disponible. Revisa la conexión y los permisos de Kalshi en Registro.')
+            raise ValueError('La cuenta cambió o se pausó. Vuelve a iniciar con la cuenta conectada.')
+        wait=getattr(self,'_transfer_retry_at',0)-time.monotonic()
+        if wait>0:
+            raise ValueError(f'{self._transfer_reason} Reintento en {math.ceil(wait)} s.')
         if not market['ticker'].startswith('KXBTC15M-') or market.get('exchange_index')!=2:
             raise ValueError('No se pudo confirmar el mercado de Crypto. No se transfirió dinero.')
         missing=cost-crypto
@@ -1946,7 +1958,8 @@ class ConnectedBot(Bot):
         if missing>default or units!=units.to_integral_value() or units<=0:
             raise ValueError('Saldo o importe de transferencia no válido.')
         uid=str(uuid.uuid4())
-        body={'client_transfer_id':uid,'amount':int(units),
+        body={'source':'event_contract','destination':'event_contract',
+              'client_transfer_id':uid,'amount':int(units),
               'source_exchange_shard':0,'destination_exchange_shard':2,
               'source_subaccount':0,'destination_subaccount':0}
         record={'client_id':uid,'target':str(cost),'amount':str(missing),
@@ -1959,14 +1972,23 @@ class ConnectedBot(Bot):
         except KalshiAPIError as exc:
             if exc.code in (400,401,403,404,422,429):
                 self.put('crypto_transfer_pending',None)
-                if exc.code!=429:
-                    self._funding_account=None
-                self.event('TRANSFERENCIA',f'Transferencia rechazada por Kalshi (HTTP {exc.code}).')
-                if exc.code!=429:
-                    raise ValueError(f'Transferencia rechazada (HTTP {exc.code}). Revisa los permisos de transferencia de la clave en Kalshi.') from exc
+                reason=f'Kalshi rechazó la transferencia (HTTP {exc.code})'
+                if exc.api_code:
+                    reason+=' · '+exc.api_code
+                if exc.code in (401,403):
+                    reason+='. Revisa los permisos de la clave en Kalshi.'
+                self._transfer_reason=reason
+                self._transfer_failures=min(6,getattr(self,'_transfer_failures',0)+1)
+                delay=max(min(60,2**self._transfer_failures),getattr(exc,'retry_after',0))
+                if exc.code in (401,403):delay=max(delay,60)
+                self._transfer_retry_at=time.monotonic()+delay
+                self.event('TRANSFERENCIA',reason)
+                raise ValueError(reason) from exc
             raise
         except Exception as exc:
             raise ValueError('Transferencia sin confirmar. Se comprobará el saldo sin duplicarla.') from exc
+        self._transfer_retry_at=0
+        self._transfer_failures=0
         record['transfer_id']=reply.get('transfer_id')
         self.put('crypto_transfer_pending',record)
         self.event('TRANSFERENCIA',f'Solicitud Default → Crypto por ${missing:.4f} · {uid}')
@@ -2966,10 +2988,7 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </div>
 </article>
-<div id="fundPanel" hidden style="padding:10px 4px;font-size:14px;line-height:1.6">
-<div id="fundCash"></div>
-<div id="realNotice">Iniciar real activa compras con dinero real. Si falta saldo, el bot mueve la diferencia de Default a Crypto hasta que pauses. El dinero puede quedar en Crypto aunque la orden no se ejecute.</div>
-</div>
+<small id="realNotice" class="muted" hidden>Compras reales con transferencia automática de Default a Crypto.</small>
 <div class="controls">
 <button class="primary" id="start" aria-describedby="realNotice" disabled>▶ INICIAR REAL</button>
 <button id="pause">Ⅱ PAUSAR</button>
@@ -3155,6 +3174,10 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 <p class="muted">Conectar verifica la cuenta y deja las entradas pausadas; INICIAR activa las operaciones.</p>
 <div class="field">
 <label>Cuenta REAL de Kalshi</label>
+</div>
+<div id="fundPanel" hidden>
+<div id="fundCash"></div>
+<small class="muted">Al iniciar, el bot transfiere de Default a Crypto solo el faltante. Si la orden no se ejecuta, ese saldo queda en Crypto.</small>
 </div>
 <div class="field">
 <label>API Key ID</label>
@@ -3576,6 +3599,7 @@ const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.runnin
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
 if(linked&&connectTimer!==null)cancelConnectRetry();
 $('#fundPanel').hidden=!linked;
+$('#realNotice').hidden=!linked||!!s.running;
 setText($('#fundCash'),s.crypto_balance==null?'Actualizando saldos…':'Default: '+money(s.default_balance)+' · Crypto: '+money(s.crypto_balance));
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
