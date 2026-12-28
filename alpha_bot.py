@@ -39,7 +39,7 @@ SIGNAL_CONFIRM_INTERVAL = 2.0
 SIGNAL_CONFIRM_MAX_GAP = 10.0
 LIVE_PRICE_MAX_AGE = 30.0
 _PRICE_OBSERVATIONS = threading.local()
-SIGNAL_ENGINE_REVISION = "btc_round_price_confirmation_v2"
+SIGNAL_ENGINE_REVISION = "btc_live_direction_v3"
 
 def _valid_live_observation(price, observed_at, source):
     value = float(price)
@@ -733,8 +733,12 @@ def _round_opening_crosscheck(state, candidate, signal, market, now):
     return candidate
 
 def _confirmation_without_trace(state, candidate, market, seconds_left, now, signal=None):
-    """Confirma la primera dirección y consérvala hasta la siguiente ronda."""
+    """Confirma la dirección actual. La primera solo se guarda para estadísticas."""
     state["entry_signal_ready"] = False
+    previous_side = state.get("active_direction")
+    previous_since = state.get("active_since")
+    if not state.get("position_open"):
+        state.update(active_direction=None, active_since=None)
     signal = signal or {}
     def clear_pending():
         state.update(pending_direction=None, pending_count=0, pending_since=None,
@@ -750,7 +754,7 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         state["fresh_samples"] = []
         state["opening_conflict"] = "Esperando datos válidos"
         return
-    if not _direction_consistent(candidate, signal, state.get("active_direction")):
+    if not _direction_consistent(candidate, signal, previous_side):
         candidate = None
     candidate = _round_opening_crosscheck(state, candidate, signal, market, now)
     source = signal.get("price_source")
@@ -784,12 +788,12 @@ def _confirmation_without_trace(state, candidate, market, seconds_left, now, sig
         samples.append({"at":observed,"price":price,"source":source})
     state["fresh_samples"] = samples[-12:]
     _reset_withdrawal(state)
-    active = state.get("active_direction")
     if state.get("position_open"):
         clear_pending()
         return
-    # La primera señal confirmada permanece fija hasta el cierre de la ronda.
-    if active in ("UP", "DOWN"):
+    # Un cambio invalida la entrada previa desde la primera lectura opuesta.
+    if candidate in ("UP", "DOWN") and candidate == previous_side:
+        state.update(active_direction=candidate, active_since=previous_since)
         clear_pending()
         state.update(entry_signal_ready=True, opening_conflict=None)
         return
@@ -1489,6 +1493,11 @@ class Bot:
                         self._enter_block_until=time.monotonic()+2
                         self._enter_block_msg=message
                         self.event('ERROR DE ENTRADA',message[:400])
+                finally:
+                    current=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
+                    if current:
+                        state=json.loads(current[0])
+                        active=state.get('active_direction')
             if not self.positions() and self.close_requested:
                 self.close_requested=False
             if not isinstance(self,ConnectedBot):
@@ -1867,8 +1876,6 @@ class ConnectedBot(Bot):
         import uuid
         if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
         if action=='buy':
-            self.account_cash=self.account.balance(force=True)
-            self.balance_at=time.monotonic()
             budget=min(Decimal(str(plan['budget'])),Decimal(str(self.account_cash)))
             count=affordable_quantity(budget,limit,count)
             if count<=0:
@@ -2011,11 +2018,12 @@ class ConnectedBot(Bot):
         if access_allowed is not None and not access_allowed():
             self.running = False
             return 'Acceso inactivo. Entradas pausadas.'
-        # Revalidar con las mismas reglas de confirmación de la ronda.
+        # Consultar el saldo antes de la última lectura para no esperar la red después.
+        self.account_cash=self.account.balance(force=True)
+        self.balance_at=time.monotonic()
         latest = self.feed.signal(market)
         remaining = engine.get_seconds_remaining(market)
-        if (latest.get('data_valid') is not True or remaining is None or remaining <= 0
-                or time.monotonic() - fresh['at'] > 5):
+        if remaining is None or remaining <= 0:
             return 'La señal o el libro cambió; esperando lectura vigente.'
         row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (market['ticker'],)).fetchone()
         state = json.loads(row[0]) if row else {}
@@ -2023,7 +2031,13 @@ class ConnectedBot(Bot):
             return 'Esperando señal vigente confirmada de la ronda.'
         if self.positions():return 'Gestión de posición abierta.'
         engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
-        if state.get('active_direction') != side or not state.get('entry_signal_ready'):
+        # Mantener el cambio incluso si se cancela la orden antes de enviarla.
+        self.db.execute('UPDATE rounds SET state=? WHERE ticker=?',(dumps(state),market['ticker']))
+        self.db.commit()
+        signal.update(latest)
+        if time.monotonic() - fresh['at'] > 5:
+            return 'Libro atrasado; esperando datos actuales.'
+        if latest.get('candidate') != side or state.get('active_direction') != side or not state.get('entry_signal_ready'):
             return 'La señal cambió; esperando lectura vigente.'
         if not entry_window_allowed(market, self.settings):return 'Fuera de ventana de compra configurada.'
         self._intent('buy',side,market['ticker'],qty,limit,plan)
