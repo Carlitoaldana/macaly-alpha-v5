@@ -1590,6 +1590,7 @@ class KalshiAccount:
         bucket = {
             ('GET', '/portfolio/balance'): 'balance',
             ('POST', '/portfolio/events/orders'): 'write',
+            ('POST', '/portfolio/intra_exchange_instance_transfer'): 'transfer',
         }.get((method, path), 'read')
         with self._request_lock:
             remaining = self._retry_deadlines.get(bucket, 0) - time.monotonic()
@@ -1652,14 +1653,32 @@ class KalshiAccount:
             if not cursor:return items
             params['cursor']=cursor
         raise ValueError('Consulta demasiado extensa; no se supone un resultado incompleto.')
+    def _primary_balance(self,index):
+        data=self.request('GET','/portfolio/balance',{'exchange_index':index,'subaccount':0})
+        try:
+            value=(Decimal(str(data['balance_dollars'])) if data.get('balance_dollars') is not None
+                   else Decimal(str(data['balance']))/100)
+            if not value.is_finite() or value<0 or value!=value.quantize(Decimal('0.0001')):
+                raise ValueError
+            return value
+        except (ArithmeticError,KeyError,ValueError):
+            raise ValueError(f'Saldo no verificable en Exchange {index}.') from None
+
     def balance(self, force=False):
+        # Use scoped primary balances, never an aggregate across subaccounts.
         with self._balance_lock:
-            if not force and self._balance_value is not None and time.monotonic()-self._balance_time<5:
+            if (not force and getattr(self,'btc_funds',None) is not None
+                    and time.monotonic()-self._balance_time<5):
                 return self._balance_value
-            value=_plan_number(self.request('GET','/portfolio/balance').get('balance'))
-            if value is None or value<0:raise ValueError('Saldo de Kalshi no verificable.')
-            self._balance_value=value/100;self._balance_time=time.monotonic()
+            self.btc_funds=None
+            self._balance_value=None
+            default=self._primary_balance(0)
+            crypto=self._primary_balance(2)
+            self.btc_funds=(default,crypto)
+            self._balance_value=float(default+crypto)
+            self._balance_time=time.monotonic()
             return self._balance_value
+
     def order(self,intent):
         if intent['order_id']:
             try:
@@ -1857,12 +1876,72 @@ class ConnectedBot(Bot):
                 self.reconcile_orders()
                 if self.pending_orders():
                     raise ValueError('Hay una orden sin confirmar. El bot la comprobará antes de iniciar.')
-                self.account_cash = self.account.balance()
+                self.account_cash = self.account.balance(force=True)
                 self.balance_at = time.monotonic()
                 self.auth_error = None
                 if self.account_cash <= 0:
                     raise ValueError('Kalshi confirmó un saldo disponible de $0.00.')
             super().command(name)
+            self._funding_account=self.account if name=='start' else None
+            if self._funding_account:
+                self.event('CONTROL','Transferencias automáticas Default → Crypto activas hasta pausar o cerrar.')
+
+    def _funding_enabled(self):
+        return self.running and getattr(self,'_funding_account',None) is self.account
+
+    def _prepare_crypto(self, market, cost):
+        """Return True only when a new transfer requires a second quote and signal."""
+        import uuid
+        default,crypto=self.account.btc_funds
+        pending=self.kv('crypto_transfer_pending')
+        if pending and crypto>=Decimal(pending['target']):
+            self.put('crypto_transfer_pending',None)
+            self.event('TRANSFERENCIA','Saldo de Crypto verificado tras la solicitud '+pending['client_id'])
+            pending=None
+        if crypto>=cost:
+            return False
+        if pending:
+            raise ValueError('Transferencia pendiente de verificar en Kalshi. No se repetirá. ID '+pending['client_id'])
+        if not self._funding_enabled():
+            raise ValueError('Transferencia no disponible. Revisa la conexión y los permisos de Kalshi en Registro.')
+        if not market['ticker'].startswith('KXBTC15M-') or market.get('exchange_index')!=2:
+            raise ValueError('No se pudo confirmar el mercado de Crypto. No se transfirió dinero.')
+        missing=cost-crypto
+        units=missing*10000
+        if missing>default or units!=units.to_integral_value() or units<=0:
+            raise ValueError('Saldo o importe de transferencia no válido.')
+        uid=str(uuid.uuid4())
+        body={'client_transfer_id':uid,'amount':int(units),
+              'source_exchange_shard':0,'destination_exchange_shard':2,
+              'source_subaccount':0,'destination_subaccount':0}
+        record={'client_id':uid,'target':str(cost),'amount':str(missing),
+                'ticker':market['ticker'],'at':stamp()}
+        self.put('crypto_transfer_pending',record)
+        self.db.commit()
+        self.account.btc_funds=None
+        try:
+            reply=self.account.request('POST','/portfolio/intra_exchange_instance_transfer',body=body)
+        except KalshiAPIError as exc:
+            if exc.code in (400,401,403,404,422,429):
+                self.put('crypto_transfer_pending',None)
+                if exc.code!=429:
+                    self._funding_account=None
+                self.event('TRANSFERENCIA',f'Transferencia rechazada por Kalshi (HTTP {exc.code}).')
+                if exc.code!=429:
+                    raise ValueError(f'Transferencia rechazada (HTTP {exc.code}). Revisa los permisos de transferencia de la clave en Kalshi.') from exc
+            raise
+        except Exception as exc:
+            raise ValueError('Transferencia sin confirmar. Se comprobará el saldo sin duplicarla.') from exc
+        record['transfer_id']=reply.get('transfer_id')
+        self.put('crypto_transfer_pending',record)
+        self.event('TRANSFERENCIA',f'Solicitud Default → Crypto por ${missing:.4f} · {uid}')
+        self.account_cash=self.account.balance(force=True)
+        self.balance_at=time.monotonic()
+        if self.account.btc_funds[1]<cost:
+            raise ValueError('Esperando que Kalshi confirme el saldo de Crypto. No se repetirá la transferencia.')
+        self.put('crypto_transfer_pending',None)
+        self.event('TRANSFERENCIA',f'Saldo confirmado en Crypto: ${self.account.btc_funds[1]:.4f}.')
+        return True
     def _position_check(self,ticker,expected):
         rows=self.account.pages('/portfolio/positions','market_positions',{'ticker':ticker})
         actual=sum(float(r.get('position_fp',r.get('position',0))) for r in rows if r.get('ticker')==ticker)
@@ -1876,7 +1955,7 @@ class ConnectedBot(Bot):
         import uuid
         if self.pending_orders():raise ValueError('Esperando confirmación de la orden anterior.')
         if action=='buy':
-            budget=min(Decimal(str(plan['budget'])),Decimal(str(self.account_cash)))
+            budget=min(Decimal(str(plan['budget'])),Decimal(str(self.account_cash)),self.account.btc_funds[1])
             count=affordable_quantity(budget,limit,count)
             if count<=0:
                 raise ValueError(f'Importe ${budget:.2f} sin cantidad ejecutable a {limit:g}¢.')
@@ -1900,8 +1979,9 @@ class ConnectedBot(Bot):
         except KalshiAPIError as exc:
             if exc.code in (400,401,403,404,422,429) or (exc.code == 409 and "fill_or_kill_insufficient_resting_volume" in str(exc)):
                 self.db.execute("UPDATE account_orders SET status='rejected' WHERE client_id=?",(client_id,));self.db.commit()
-            if action=='buy' and exc.code==400 and 'insufficient_balance' in str(exc):
-                raise ValueError(f'Kalshi rechazó compra {side}: saldo consultado ${plan["available_cash"]:.2f}, {count:g} contratos, límite {limit:g}¢, costo máximo ${plan["max_cost"]:.2f}, precio YES enviado {body["price"]}, lado {body["side"]}.') from exc
+            if action=='buy' and any(k in str(exc) for k in ('insufficient_shard_balance','insufficient_balance')):
+                self.account.btc_funds=None
+                raise ValueError('Kalshi rechazó la compra por saldo. Se actualizarán Default y Crypto antes de reintentar.') from exc
             raise
         self.reconcile_orders()
     def reconcile_orders(self):
@@ -1994,54 +2074,70 @@ class ConnectedBot(Bot):
 
     def _execute_entry(self,market,book,side,quantity,price,fee,cost,signal,current_routes):
         if self.pending_orders():return 'Esperando confirmación de Kalshi; no se repite la compra.'
-        self.account_cash=self.account.balance();self.balance_at=time.monotonic()
-        progression=self.martingale_plan()
-        cash=min(self.totals()['cash'],self.account_cash)
-        allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
-        budget=min(cash,allocation)
-        limit=int(self.settings['max_entry_cents'])
-        conflict=self._position_check(market['ticker'],0)
-        if conflict:return conflict
-        fresh=self.feed.book(market['ticker'])
-        if engine.get_seconds_remaining(market)<=0 or time.monotonic()-fresh['at']>5:return 'Ronda o libro vencido.'
-        asks=fresh[side]['asks']
-        error=entry_problem(asks,budget,self.settings,side)
-        if error:
-            return error
-        qty,limit=bounded_buy(asks,budget,limit)
-        if not qty:
-            return 'Sin cantidad ejecutable dentro del presupuesto.'
-        plan={'reverse':False,'tp_pct':self.settings['take_profit_pct'],
-              'sl_pct':self.settings['stop_loss_pct'],'budget':budget,
-              'martingale_level':progression['level'] if progression['enabled'] else None}
-        access_allowed = getattr(self, 'access_allowed', None)
-        if access_allowed is not None and not access_allowed():
-            self.running = False
-            return 'Acceso inactivo. Entradas pausadas.'
-        # Consultar el saldo antes de la última lectura para no esperar la red después.
+        if not market['ticker'].startswith('KXBTC15M-'):
+            return 'Mercado ajeno a BTC 15 minutos.'
+        if market.get('exchange_index') is None:
+            details=self.feed.market_details(market['ticker'])
+            if details.get('ticker')!=market['ticker']:
+                return 'Mercado sin verificar.'
+            market={**market,'exchange_index':details.get('exchange_index')}
+        if str(market.get('exchange_index'))!='2':
+            return 'Kalshi no confirmó Exchange 2 para esta ronda. No se moverán fondos.'
+        market={**market,'exchange_index':2}
         self.account_cash=self.account.balance(force=True)
         self.balance_at=time.monotonic()
-        latest = self.feed.signal(market)
-        remaining = engine.get_seconds_remaining(market)
-        if remaining is None or remaining <= 0:
-            return 'La señal o el libro cambió; esperando lectura vigente.'
-        row = self.db.execute('SELECT state FROM rounds WHERE ticker=?', (market['ticker'],)).fetchone()
-        state = json.loads(row[0]) if row else {}
-        if state.get('engine_revision') != SIGNAL_ENGINE_REVISION:
+        progression=self.martingale_plan()
+        limit=int(self.settings['max_entry_cents'])
+        access_allowed=getattr(self,'access_allowed',None)
+        row=self.db.execute('SELECT state FROM rounds WHERE ticker=?',(market['ticker'],)).fetchone()
+        state=json.loads(row[0]) if row else {}
+        if state.get('engine_revision')!=SIGNAL_ENGINE_REVISION:
             return 'Esperando señal vigente confirmada de la ronda.'
-        if self.positions():return 'Gestión de posición abierta.'
-        engine._confirmation_without_trace(state, latest.get('candidate'), market, remaining, utcnow(), latest)
-        # Mantener el cambio incluso si se cancela la orden antes de enviarla.
-        self.db.execute('UPDATE rounds SET state=? WHERE ticker=?',(dumps(state),market['ticker']))
-        self.db.commit()
-        signal.update(latest)
-        if time.monotonic() - fresh['at'] > 5:
-            return 'Libro atrasado; esperando datos actuales.'
-        if latest.get('candidate') != side or state.get('active_direction') != side or not state.get('entry_signal_ready'):
-            return 'La señal cambió; esperando lectura vigente.'
-        if not entry_window_allowed(market, self.settings):return 'Fuera de ventana de compra configurada.'
-        self._intent('buy',side,market['ticker'],qty,limit,plan)
-        return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
+
+        # Tras una transferencia, repetir todas las verificaciones sin ampliar el presupuesto.
+        ceiling=None
+        for attempt in range(2):
+            if not self.running or self.close_requested or self.positions() or self.pending_orders():
+                return 'Entrada detenida o pendiente de confirmación.'
+            cash=self.totals()['cash']
+            allocation=progression['budget'] if progression['enabled'] else cash*self.settings['risk_pct']/100
+            budget=min(Decimal(str(cash)),Decimal(str(allocation)))
+            if ceiling is not None:
+                budget=min(budget,ceiling,self.account.btc_funds[1])
+            conflict=self._position_check(market['ticker'],0)
+            if conflict:return conflict
+            fresh=self.feed.book(market['ticker'])
+            if fresh.get('ticker')!=market['ticker']:
+                return 'Esperando el libro de esta ronda.'
+            asks=fresh[side]['asks']
+            error=entry_problem(asks,budget,self.settings,side)
+            if error:return error
+            qty,price_limit=bounded_buy(asks,budget,limit)
+            if not qty:return 'Sin cantidad ejecutable dentro del presupuesto.'
+            if access_allowed is not None and not access_allowed():
+                self.running=False
+                return 'Acceso inactivo. Entradas pausadas.'
+            latest=self.feed.signal(market)
+            remaining=engine.get_seconds_remaining(market)
+            if not remaining or remaining<=0:return 'Ronda vencida.'
+            engine._confirmation_without_trace(state,latest.get('candidate'),market,remaining,utcnow(),latest)
+            self.db.execute('UPDATE rounds SET state=? WHERE ticker=?',(dumps(state),market['ticker']))
+            self.db.commit()
+            signal.update(latest)
+            if time.monotonic()-fresh['at']>5:return 'Libro atrasado; esperando datos actuales.'
+            if (not state.get('entry_signal_ready') or state.get('active_direction')!=side
+                    or latest.get('candidate')!=side or latest.get('data_valid') is not True):
+                return 'La señal cambió; esperando lectura vigente.'
+            if not entry_window_allowed(market,self.settings):return 'Fuera de ventana de compra configurada.'
+            needed=buy_max_cost_cents(qty,price_limit)/100
+            if attempt==0 and self._prepare_crypto(market,needed):
+                ceiling=needed
+                continue
+            plan={'reverse':False,'tp_pct':self.settings['take_profit_pct'],
+                  'sl_pct':self.settings['stop_loss_pct'],'budget':float(budget),
+                  'martingale_level':progression['level'] if progression['enabled'] else None}
+            self._intent('buy',side,market['ticker'],qty,price_limit,plan)
+            return 'Compra enviada a Kalshi; se registra únicamente lo ejecutado.'
     def _close(self,p,price,reason,settlement=False):
         if self.pending_orders():return
         if settlement:
@@ -2097,6 +2193,10 @@ class ConnectedBot(Bot):
     def view(self):
         result=super().view()
         if self.pending_orders():result['message']='Orden de Kalshi pendiente de confirmar; no se enviará otra hasta resolverla.'
+        balances=getattr(self.account,'btc_funds',None)
+        result.update(
+                      crypto_balance=float(balances[1]) if balances else None,
+                      default_balance=float(balances[0]) if balances else None)
         result.update(mode='REAL',
                       execution_mode=self.account.environment,pending_orders=len(self.pending_orders()),
                       account_balance=None if self.auth_error else self.account_cash,account_balance_age=max(0,time.monotonic()-self.balance_at))
@@ -2295,7 +2395,7 @@ def _connect_kalshi(controller,payload):
                     linked.feed.account=client
         controller.bot=linked
     status='Entradas activas.' if linked.running else 'Entradas pausadas. Pulsa INICIAR cuando quieras operar.'
-    return {'message':f'Cuenta REAL conectada · saldo ${cash:.2f}. {status}',
+    return {'message':f'Cuenta REAL conectada · Default + Crypto ${cash:.2f}. {status}',
             'verified_at':stamp(),'environment':env,'balance':cash}
 
 
@@ -2831,8 +2931,12 @@ window.addEventListener('DOMContentLoaded',function(){var a=document.querySelect
 </div>
 </div>
 </article>
+<div id="fundPanel" hidden style="padding:10px 4px;font-size:14px;line-height:1.6">
+<div id="fundCash"></div>
+<div id="realNotice">Iniciar real activa compras con dinero real. Si falta saldo, el bot mueve la diferencia de Default a Crypto hasta que pauses. El dinero puede quedar en Crypto aunque la orden no se ejecute.</div>
+</div>
 <div class="controls">
-<button class="primary" id="start" disabled>▶ INICIAR REAL</button>
+<button class="primary" id="start" aria-describedby="realNotice" disabled>▶ INICIAR REAL</button>
 <button id="pause">Ⅱ PAUSAR</button>
 <button class="danger" id="close">□ CERRAR TODO</button>
 </div>
@@ -3057,7 +3161,11 @@ function toast(msg){$('#toast').textContent=msg;$('#toast').classList.remove('hi
 function busy(on){for(const s of ['#start','#pause','#close','#testApi','#exportCSV','#settings button[type=submit]'])$(s).disabled=on}
 function action(action,payload={}){if(pending){toast('Esperando confirmación del servidor.');return}let id=Date.now()+'-'+(++sequence)+'-'+Math.random().toString(36).slice(2);pending=id;busy(true);post('streamlit:setComponentValue',{value:{id,action,payload},dataType:'json'});setTimeout(()=>{if(pending===id){pending=null;busy(false);toast('Sin confirmación del servidor. Revisa Registro antes de repetir.')}},25000)}
 document.querySelectorAll('[data-page]').forEach((b,i)=>b.onclick=()=>{document.querySelectorAll('.page').forEach(p=>p.classList.add('hidden'));$('#'+b.dataset.page).classList.remove('hidden');document.querySelectorAll('[data-page]').forEach(n=>n.classList.remove('active'));b.classList.add('active');$('#pageTitle').textContent=titles[b.dataset.page];$('#pageNum').textContent=String(i+1).padStart(2,'0');height()});
-$('#start').onclick=()=>{if(!(current?.execution_mode==='live')||!confirm('¿Iniciar compras reales en Kalshi con los ajustes actuales?'))return;action('command',{command:'start',accept_real:true})};$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
+$('#start').onclick=()=>{
+ if(current?.execution_mode!=='live'||current.running||pending)return;
+ action('command',{command:'start',accept_real:true,start_version:2});
+};
+$('#pause').onclick=()=>action('command',{command:'pause'});$('#close').onclick=()=>{if(confirm('¿Pausar compras y cerrar las posiciones del bot en Kalshi?'))action('command',{command:'close'})};
 const form=$('#settings');
 let levelLayout='';
 function martingalePreview(){
@@ -3409,9 +3517,11 @@ let settingsSignature='';
 function update(s){current=s;const fresh=s.updated&&Date.now()-Date.parse(s.updated)<15000&&s.status!=='SIN DATOS',active=fresh?s.signal:null;
 const entryStatus=!(s.execution_mode==='live')?'SIN CONEXIÓN A KALSHI':s.running?'ACTIVO':'ENTRADAS PAUSADAS';
 setText($('#status'),entryStatus);setText($('#sideStatus'),entryStatus);$('#radar').classList.toggle('paused',!fresh);showRadarSignal(active);setText($('#signalValidity'),s.signal_ready?'CONFIRMADA':'EN REVISIÓN');setText($('#activeSignal'),active||'ESPERANDO');setText($('#firstSignal'),s.first_signal||'—');setText($('#marketLabel'),fresh?(s.book?.source==='websocket'?' · WEBSOCKET ACTIVO':' · DATOS ACTIVOS'):' · SIN DATOS');setText($('#feedStatus'),fresh?'● Mercado conectado':'● Esperando datos');const linked=(s.execution_mode==='live');
+$('#fundPanel').hidden=!linked;
+setText($('#fundCash'),s.crypto_balance==null?'Actualizando saldos…':'Default: '+money(s.default_balance)+' · Crypto: '+money(s.crypto_balance));
 const pauseDetails=linked&&!s.running&&s.pause_reason?s.pause_reason+' · ':'';
 const positionDetails=linked&&!s.running&&s.positions.length?'Posición abierta registrada · ':'';
-setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
+setText($('#liveMessage'),((s.mode||'REAL')+' · ')+pauseDetails+positionDetails+s.message);$('#start').disabled=!!pending||!linked||!!s.running;setText($('#executionModeLabel'),'● '+(s.mode||'REAL'));setText($('#executionFooter'),s.mode||'ENTORNO REAL');setText($('#accountTypeLabel'),linked?'Cuenta de Kalshi conectada':'Cuenta REAL sin conectar');$('#positionNote').dataset.connected=String(linked);
 setText($('#radarNotice'),(s.retention||'Pausar entradas mantiene las salidas. Cerrar todo espera liquidez y precios actuales.')+' · '+(s.market?.ticker||'Sin ronda verificada'));setText($('#entryLimit'),(s.settings.max_entry_cents===99?(s.settings.min_entry_cents?'≥'+s.settings.min_entry_cents+' ¢':'Sin límites'):(s.settings.min_entry_cents?s.settings.min_entry_cents+'–':'≤')+s.settings.max_entry_cents+' ¢'));setText($('#goalDisplay'),money(s.settings.daily_goal_dollars));setText($('#sessionTime'),'MIAMI · '+localtime(new Date().toISOString()));
 let metrics=document.querySelectorAll('[data-metric]');[s.totals.accumulated,s.totals.realized].forEach((value,i)=>{setText(metrics[i],(value>0?'+':'')+money(value));metrics[i].style.color=value>0?'#34d399':value<0?'#f87171':'inherit'});let progress=s.settings.daily_goal_dollars?Math.max(0,Math.min(100,s.totals.accumulated/s.settings.daily_goal_dollars*100)):0;$('.performance .strength i').style.width=progress+'%';setText($('#progressText'),progress.toFixed(0)+'% · '+s.totals.completed+' cerradas');updateGoalRing(s.signal_stats);
 let count=s.positions.reduce((n,p)=>n+p.quantity,0);setText($('#openContracts'),count+' CONTRATOS');let net=0,netAtTarget=0,hasTarget=true,marked=true;for(const p of s.positions){if(!fresh||p.ticker!==s.market?.ticker){marked=false;break}let left=p.quantity,value=0;for(const [price,n]of s.book?.[p.side]?.bids||[]){let take=Math.min(left,n);left-=take;value+=take*price;if(left<=0)break}if(left>0){marked=false;break}const fees=p.entry_fee+s.settings.fee_cents_per_contract*p.quantity/100;
@@ -3431,7 +3541,7 @@ setText($('#positionPaid'),money(s.positions.reduce((total,p)=>total+p.entry*p.q
 setText($('#unrealized'),closedPosition?'+'+money(closedPosition.pnl):marked?((net>0?'+':'')+money(net)):'—');
 $('#unrealized').style.color=closedPosition||(marked&&openPosition&&net>0)?'#34d399':marked&&openPosition&&net<0?'#f87171':'inherit';
 setText($('#positionNote'),closedPosition?'Cierre confirmado por Kalshi':openPosition?(marked?'Neto estimado · comisiones de salida estimadas':'Esperando liquidez / liquidación'):'Sin operaciones');
-setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Cuenta: '+money(s.account_balance):''));
+setText($('#cashLabel'),'Disponible del bot: '+money(s.totals.cash)+(linked?' · Default + Crypto: '+money(s.account_balance):''));
 const signature=JSON.stringify(s.settings);
 if(!loaded||(!dirty&&settingsSignature!==signature)){settingsSignature=signature;for(const [name,key]of Object.entries(names)){let el=form.elements[name];if(el.type==='checkbox')el.checked=s.settings[key];else {let raw=s.settings[key];let value=(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw)))?Number(raw):(name==='tp'?90:name==='sl'?50:Number(el.value)||0);if(el.tagName==='SELECT'){for(const o of Array.from(el.options)){if(!Number.isFinite(Number(o.value))||o.textContent.includes('undefined')||o.textContent.includes('NaN'))o.remove()}if(!Array.from(el.options).some(o=>Number(o.value)===value)){let option=document.createElement('option');option.value=String(value);option.textContent=value===0?'Desactivado':(name==='sl'?'−':'+')+value+'%';el.add(option)}}if(el.value!==String(value))el.value=String(value)}}loaded=true;setText($('#savedState'),'AJUSTES DEL SERVIDOR')}form.elements.balance.disabled=s.running||s.positions.length>0;
 martingalePreview();
@@ -3589,6 +3699,9 @@ class Controller:
                 command=payload.get('command')
                 if command=='start' and payload.get('accept_real') is not True:
                     raise ValueError('Confirma el inicio de las compras reales.')
+                # Una página antigua no muestra el alcance del nuevo inicio.
+                if command=='start' and payload.get('start_version')!=2:
+                    raise ValueError('Actualiza la página para usar la nueva versión de Iniciar real.')
                 self.bot.command(command)
                 reply['message']={'start':'Operaciones en Kalshi activadas.','pause':'Entradas pausadas; salidas vigiladas.',
                                   'close':'Cierre solicitado; esperando liquidez actual.'}[command]
